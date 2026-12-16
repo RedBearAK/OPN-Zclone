@@ -5395,12 +5395,9 @@ fi
 CMD_GIVEN="$1"
 CMD="$(new_name "$1")"; shift
 case "$CMD" in
-	version|--version|-V|changelog|action-text) [ $# -eq 0 ] || usage "too many arguments" ;;
-esac
-case "$CMD" in
-	version|--version|-V) msg "opn-zclone ${VERSION}"; STEP="done"; exit 0 ;;
-	changelog) cmd_changelog; STEP="done"; exit 0 ;;
-	action-text) action_text; STEP="done"; exit 0 ;;
+	version|--version|-V) [ $# -eq 0 ] || usage "too many arguments"; msg "opn-zclone ${VERSION}"; STEP="done"; exit 0 ;;
+	changelog) [ $# -eq 0 ] || usage "too many arguments"; cmd_changelog; STEP="done"; exit 0 ;;
+	action-text) [ $# -eq 0 ] || usage "too many arguments"; action_text; STEP="done"; exit 0 ;;
 	help|-h|--help) cmd_help "$@" ;;
 esac
 help_entry "$CMD" >/dev/null || unknown_command "$CMD"
