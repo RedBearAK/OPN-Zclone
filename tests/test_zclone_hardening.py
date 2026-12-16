@@ -349,6 +349,30 @@ class StorePath(ZcloneCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
 
+class OtherRuns(ZcloneCase):
+    """other_runs leaves out this run and every process below it, at any depth."""
+
+    def test_descendants_at_any_depth_are_not_other_runs(self):
+        write(os.path.join(self.bin, "ps"), '#!/bin/sh\ncat "$FX/ps"\n')
+        os.chmod(os.path.join(self.bin, "ps"), 0o755)
+        table = ("    1     0 /sbin/init --\n"
+                 "{me} 900 /bin/sh /usr/local/sbin/opn-zclone create-bundle\n"
+                 " 7001 {me} /bin/sh /usr/local/sbin/opn-zclone create-bundle\n"
+                 " 7002  7001 /bin/sh /usr/local/sbin/opn-zclone create-bundle\n"
+                 "70031  7002 sh /tmp/opn-zclone install\n"
+                 " 7004 70031 zfs send -R zroot@bundle-20261216014500\n"
+                 " 5120     1 /bin/sh /usr/local/sbin/opn-zclone refresh-clone da4\n"
+                 " 5121  5120 /bin/sh /usr/local/sbin/opn-zclone refresh-clone da4\n"
+                 "  880     1 dash /root/zclone status\n"
+                 "  881     1 /usr/local/bin/python3 /root/opn-zclone-notes.py\n")
+        done = self.harness('printf "{}" "$$" "$$" > "$FX/ps"; other_runs'.format(
+            table.replace("{me}", "%s").replace("\n", "\\n")))
+        self.assertEqual(done.stdout.splitlines(), [
+            "5120: /bin/sh /usr/local/sbin/opn-zclone refresh-clone da4",
+            "5121: /bin/sh /usr/local/sbin/opn-zclone refresh-clone da4",
+            "880: dash /root/zclone status"], done.stderr)
+
+
 class Wording(ZcloneCase):
     """Help texts that must be right: csh needs env for PATH=, set-keep all and --auto-prune."""
 

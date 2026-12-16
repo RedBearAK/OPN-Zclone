@@ -5054,20 +5054,35 @@ changelog_since() {
 }
 
 # Other opn-zclone runs: processes that are a shell running a file named
-# opn-zclone (or zclone, its old name), other than this run and the
-# subshells it has forked. Prints "pid: command" lines.
+# opn-zclone (or zclone, its old name), other than this run and every
+# process below it at any depth (subshells, pipe helpers, a script it
+# started). Prints "pid: command" lines.
 other_runs() {
 	ps -axww -o pid= -o ppid= -o command= 2>/dev/null | awk -v me="$$" '
-		$1 == me || $2 == me { next }
-		{ shell = $3; sub(/.*\//, "", shell) }
-		shell != "sh" && shell != "dash" { next }
-		{
-			for (i = 4; i <= NF; i++) {
-				f = $i; sub(/.*\//, "", f)
-				if (f == "opn-zclone" || f == "zclone") {
-					line = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", line)
-					print $1 ": " line
-					next
+		{ parent[$1] = $2; text[NR] = $0; id[NR] = $1 }
+		# Is process p this run or one of its descendants (a subshell, a
+		# pipe helper, anything started below it, at any depth)?
+		function ours(p,   n) {
+			for (n = 0; p != "" && p > 1 && n < 1000; n++) {
+				if (p == me) return 1
+				p = parent[p]
+			}
+			return 0
+		}
+		END {
+			for (r = 1; r <= NR; r++) {
+				if (ours(id[r])) continue
+				nf = split(text[r], w, /[ \t]+/)
+				o = (w[1] == "") ? 1 : 0
+				shell = w[3 + o]; sub(/.*\//, "", shell)
+				if (shell != "sh" && shell != "dash") continue
+				for (i = 4 + o; i <= nf; i++) {
+					f = w[i]; sub(/.*\//, "", f)
+					if (f == "opn-zclone" || f == "zclone") {
+						line = text[r]; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", line)
+						print id[r] ": " line
+						break
+					}
 				}
 			}
 		}'
