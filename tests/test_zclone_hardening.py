@@ -540,6 +540,49 @@ class BundleChecksums(StoreCase):
             self.assertEqual(handle.read(), "protective MBR stand-in\n")
 
 
+class LostLabelSnapshot(RebuildCase):
+    """refresh-clone: a source dataset (not a clone) without the label snapshot that the clone's has is no base."""
+
+    BASE = "zclone-A-20261205041500"
+
+    def setUp(self):
+        super().setUp()
+        self.shared("zclone-A-20261128231500")
+        self.shared(self.BASE)
+        self.snap("2026-12-09-manual", ["zroot/var"])
+
+    def drop_on_source(self, dataset, *names):
+        write(os.path.join(self.fx, "zsnaps"), "".join(
+            line + "\n" for line in self.zsnaps() if line.split("\t")[0] not in [dataset + "@" + n for n in names]))
+
+    def test_a_dataset_that_lost_the_snapshot_makes_the_rebuild_offered(self):
+        # zfs rollback or destroy on the source took both label snapshots of
+        # var/log; the clone's var/log still has them.
+        self.drop_on_source("zroot/var/log", "zclone-A-20261128231500", self.BASE)
+        done = self.run_clone("zclone-A\n")
+        self.assertIn("da4 (zclone-A) and zroot share no complete snapshot", done.stdout)
+        self.assert_rebuilt_and_copied(done, "900001")
+
+    def test_only_the_older_snapshot_is_still_whole(self):
+        self.drop_on_source("zroot/tmp", self.BASE)
+        done = self.run_clone("yes\n")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        sends = [line for line in self.read("zfs.log").splitlines() if line.startswith("zfs send")]
+        self.assertIn("-I zroot@zclone-A-20261128231500 ", sends[-1])
+
+    def test_a_failed_receive_leaves_no_new_snapshot_on_the_source(self):
+        before = self.names("zroot")
+        write(os.path.join(self.fx, "recv_mode"), "partial:3")
+        done = self.run_clone("yes\n")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(self.names("zroot"), before)
+        self.assertIn("removed one-shot snapshot zroot@zclone-A-", self.read_log())
+
+    def read_log(self):
+        with open(os.path.join(self.state, "zclone.log")) as handle:
+            return handle.read()
+
+
 # Drives as files: /dev/NAME is fx/dev.NAME for dd (both ways) and
 # device_head; the scrub finds nothing.
 DEVICE_FILES = ('scrub_pool() { :; }; '

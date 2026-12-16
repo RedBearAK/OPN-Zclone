@@ -2017,18 +2017,33 @@ common_base_snapshot() {
 	cb_lbl="$1"
 	cb_have="$(zfs list -H -o name,guid -t snapshot -r "$cb_lbl" 2>/dev/null)" || cb_have=""
 	cb_src="$(zfs list -H -o name,guid -t snapshot -r "${POOL}" 2>/dev/null)" || cb_src=""
-	printf '%s\n--\n%s\n' "$cb_have" "$cb_src" | awk -F'\t' -v lbl="$cb_lbl" -v pool="${POOL}" '
-		$0 == "--" { src = 1; next }
+	cb_ds="$(zfs list -H -o name,origin -t filesystem,volume -r "${POOL}" 2>/dev/null)" || cb_ds=""
+	printf '%s\n--\n%s\n--\n%s\n' "$cb_have" "$cb_src" "$cb_ds" | awk -F'\t' -v lbl="$cb_lbl" -v pool="${POOL}" '
+		function rel(ds, top) { return ds == top ? "" : (index(ds, top "/") == 1 ? substr(ds, length(top) + 1) : "\001") }
+		$0 == "--" { part++; next }
 		NF < 2 { next }
+		part == 2 { if ($2 == "-" && rel($1, pool) != "\001") plain[rel($1, pool)] = 1; next }
 		{ at = index($1, "@"); ds = substr($1, 1, at - 1); sn = substr($1, at + 1) }
+		part == 0 { clonesnaps[rel(ds, lbl)] = 1 }
 		index(sn, lbl "-") != 1 || substr(sn, length(lbl) + 2) !~ /^[0-9]+$/ { next }
-		!src { have[sn "@" $2 ""] = 1; next }
+		part == 0 { have[sn "@" $2 ""] = 1; next }
 		ds != pool && index(ds, pool "/") != 1 { next }
 		{
+			srcsn[rel(ds, pool) "@" sn] = 1
 			if (ds == pool) onsrc[sn] = 1
 			if (!((sn "@" $2 "") in have)) bad[sn] = 1
 		}
-		END { for (s in onsrc) if (!bad[s]) print s }' | sort -r | head -n 1
+		# A dataset of the source that is not itself a clone (origin "-")
+		# and lacks the snapshot, while the clone holds snapshots on a
+		# dataset of that name: an incremental stream would send it in full
+		# onto snapshots, which a receive refuses. Such a snapshot is no base.
+		END {
+			for (s in onsrc) {
+				if (bad[s]) continue
+				for (d in plain) if ((d in clonesnaps) && !((d "@" s) in srcsn)) { bad[s] = 1; break }
+				if (!bad[s]) print s
+			}
+		}' | sort -r | head -n 1
 }
 
 # Number of snapshots of any dataset in pool $1.
@@ -2674,6 +2689,10 @@ clone_cycle() {
 
 	step "snapshot ${POOL}@${snap}"
 	zfs snapshot -r "${POOL}@${snap}"
+	# Until the clone holds it, a failed or stopped run removes it again
+	# (on_exit): left on the source, it would count against the snapshots
+	# kept there and could push the last good base out.
+	ONESHOT_SNAP="${POOL}@${snap}"
 
 	step "send ${POOL}@${snap} -> ${lbl}"
 	if [ -n "$base" ]; then
@@ -2695,6 +2714,7 @@ clone_cycle() {
 	write_clone_state NOT-VERIFIED "the copy did not finish"
 	send_to_pool "$est" "$lbl" "$@"
 	zfs list -H -o name -t snapshot "${lbl}@${snap}" >/dev/null 2>&1 || die "receive did not produce ${lbl}@${snap}"
+	ONESHOT_SNAP=""
 
 	step "set bootfs and fix up clone root"
 	set_clone_bootfs_name "$lbl"
