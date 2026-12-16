@@ -267,7 +267,7 @@ When the drive has died:
 
 4. Choose the bundle, then the drive. The installer stick, the store and any drive in use are never offered, and the list says why each was left out.
 5. Read what it shows and type what it asks for. A drive that still holds a system takes two answers: the drive's name, then `zroot`.
-6. Wait for `MATCH`. The whole drive has then been read back, and its boot files compared with the bundle. If it says `DIFFERENT` or `FAILED`, do not rely on that drive.
+6. Wait for `MATCH`. The whole pool has then been read back, and its boot files compared with the bundle. If it says `DIFFERENT` or `FAILED`, do not rely on that drive.
 7. Type `shutdown -p now`, remove the stick and the store, and start the firewall. It comes up as a normal installation with the bundle's settings.
 
 A bundle encrypted with a passphrase asks for it twice: once as a test before anything is erased, and again for the copy. A bundle encrypted to a key needs `--identity FILE` at the end of the second line, with the key file on another stick. Mount that stick first, on a folder you make under `/tmp`; the rest of the installer system is read-only.

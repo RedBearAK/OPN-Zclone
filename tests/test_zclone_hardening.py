@@ -349,6 +349,20 @@ class StorePath(ZcloneCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
 
+class Wording(ZcloneCase):
+    """Help texts that must be right: csh needs env for PATH=, set-keep all and --auto-prune."""
+
+    def test_rescue_help_names_env_for_the_age_path(self):
+        done = self.run_zclone("help", "rescue")
+        self.assertIn("  env PATH=/tmp:$PATH sh /mnt/opn-zclone rescue\n", done.stdout)
+        with open(self.script) as handle:
+            self.assertIn("run again with: env PATH=/tmp:\\$PATH sh $0 rescue", handle.read())
+
+    def test_set_keep_says_auto_prune_still_deletes(self):
+        done = self.run_zclone("help", "set-keep")
+        self.assertIn("create-bundle --auto-prune\nstill deletes older bundles", done.stdout)
+
+
 def subprocess_label(case, label):
     done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,
                            label], capture_output=True, text=True, env=case.env(), timeout=60)
