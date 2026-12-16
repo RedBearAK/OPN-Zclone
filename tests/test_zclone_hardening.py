@@ -9,6 +9,7 @@ Run: python3 -m unittest discover -s tests
 """
 
 import os
+import subprocess
 import sys
 import unittest
 
@@ -105,6 +106,65 @@ class KeepCounts(StoreCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(self.mine_left(), ["fw-20261119T224107Z", "fw-20261124T075959Z"])
         self.assertIn("other-20261001T000000Z", os.listdir(self.bundles))
+
+
+class Labels(ZcloneCase):
+    """valid_label by text, forget-clone's argument checked, registry and snapshots compared exactly."""
+
+    REGISTRY = ("zclone-A|uuid-a|111|ident-a|64023257088|2026-11-02 03:15:00\n"
+                "zclone-spare1|uuid-s|222|ident-s|32023257088|2026-11-19 22:41:07\n"
+                "zclone-B|uuid-b|333|ident-b|250059350016|2026-10-09 12:00:00\n")
+
+    def setUp(self):
+        super().setUp()
+        self.registry = os.path.join(self.state, "registry")
+        write(self.registry, self.REGISTRY)
+
+    def test_valid_label_takes_letters_and_digits_only(self):
+        good = ("zclone-A", "zclone-spare1", "zclone-ABCDEFGHIJKLMNOP", "zclone-7")
+        bad = ("zclone-", "zclone-.*", "zclone-a b", "zclone-ABCDEFGHIJKLMNOPQ", "zclone-[AB]", "zclone-A|x",
+               "zclone-\u00e9", "Zclone-A", "zclone-A-efi", "xzclone-A", "zclone-*")
+        for label in good + bad:
+            done = subprocess_label(self, label)
+            self.assertEqual(done, "yes" if label in good else "no", label)
+
+    def test_forget_clone_refuses_a_pattern_and_keeps_the_registry(self):
+        for label in ("zclone-.*", "zclone-[AB]", "zclone-A.*"):
+            done = subprocess.run(["dash", self.script, "forget-clone", label], capture_output=True, text=True,
+                                  input=label + "\n", env=self.env(), timeout=60)
+            self.assertEqual(done.returncode, 1, label + ": " + done.stdout + done.stderr)
+            self.assertIn("not a clone label", done.stderr, label)
+            with open(self.registry) as handle:
+                self.assertEqual(handle.read(), self.REGISTRY, label)
+
+    def test_registry_lookup_compares_the_whole_label(self):
+        done = self.harness('REGISTRY="{}"; registry_lookup zclone-spare && echo found; '
+                            'registry_lookup zclone-B | cut -d"|" -f3'.format(self.registry))
+        self.assertEqual(done.stdout, "333\n", done.stderr)
+
+    def test_only_the_labels_own_snapshots_are_pruned(self):
+        write(os.path.join(self.fx, "snaps"), "\n".join([
+            "zroot@zclone-A-20261102031500", "zroot@zclone-A-20261119224107", "zroot@zclone-A-20261009120000",
+            "zroot@zclone-AB-20261001000000", "zroot@zclone-A-manual", "zroot@zclone-A-", "zroot@2026-11-01-be",
+            "zroot@zclone-A-20261124075959x", "zroot@zclone-A-20260901000000"]) + "\n")
+        stub = os.path.join(self.bin, "zfs")
+        with open(stub) as handle:
+            body = handle.read()
+        write(stub, body.replace('case "$1" in', 'case "$1" in\n  list) [ "$2" = -H ] && { cat "$FX/snaps"; exit 0; } ;;', 1))
+        done = self.harness("prune_snapshots zroot zclone-A")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(os.path.join(self.fx, "snaps")) as handle:
+            left = handle.read().split()
+        self.assertEqual(sorted(left), sorted([
+            "zroot@zclone-A-20261102031500", "zroot@zclone-A-20261119224107",
+            "zroot@zclone-AB-20261001000000", "zroot@zclone-A-manual", "zroot@zclone-A-", "zroot@2026-11-01-be",
+            "zroot@zclone-A-20261124075959x"]))
+
+
+def subprocess_label(case, label):
+    done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,
+                           label], capture_output=True, text=True, env=case.env(), timeout=60)
+    return done.stdout.strip()
 
 
 if __name__ == "__main__":

@@ -1393,7 +1393,15 @@ choose_run_disk() {
 # import; ident and mediasize are informational.
 registry_lookup() {
 	[ -f "${REGISTRY}" ] || return 1
-	grep "^$1|" "${REGISTRY}" || return 1
+	awk -F'|' -v l="$1" '$1 == l { print; f = 1 } END { exit !f }' "${REGISTRY}" || return 1
+}
+
+# Filter: of the snapshot names on stdin (the part after @), print those
+# that are label $1's own, $1-DIGITS, compared as text and never as a
+# pattern. Boot environment snapshots and anything made by hand pass no
+# further.
+label_snaps() {
+	awk -v l="$1-" 'index($0, l) == 1 && substr($0, length(l) + 1) ~ /^[0-9]+$/'
 }
 
 registry_field() {
@@ -1954,7 +1962,7 @@ common_base_snapshot() {
 		$0 == "--" { src = 1; next }
 		NF < 2 { next }
 		{ at = index($1, "@"); ds = substr($1, 1, at - 1); sn = substr($1, at + 1) }
-		sn !~ ("^" lbl "-[0-9]*$") { next }
+		index(sn, lbl "-") != 1 || substr(sn, length(lbl) + 2) !~ /^[0-9]+$/ { next }
 		!src { have[sn "@" $2 ""] = 1; next }
 		ds != pool && index(ds, pool "/") != 1 { next }
 		{
@@ -2011,14 +2019,13 @@ rebuild_clone_pool() {
 }
 
 # Destroy all but the newest KEEP_SNAPSHOTS label snapshots on a pool.
-# Only names matching ^<label>-[0-9]*$ are ever considered, so boot
-# environment snapshots and anything created by hand are never touched.
+# Only the label's own snapshots, <label>-DIGITS (label_snaps), are ever
+# considered, so boot environment snapshots and anything created by hand
+# are never touched.
 prune_snapshots() {
 	p="$1"; lbl="$2"
-	zfs list -H -o name -t snapshot -d 1 "$p" | sed 's/.*@//' | grep "^${lbl}-[0-9]*$" | sort -r | awk -v keep="${KEEP_SNAPSHOTS}" 'NR > keep' | while read -r s; do
-		case "$s" in
-			${lbl}-[0-9]*) msg "Pruning ${p}@${s}"; zfs destroy -r "${p}@${s}" ;;
-		esac
+	zfs list -H -o name -t snapshot -d 1 "$p" | sed 's/.*@//' | label_snaps "$lbl" | sort -r | awk -v keep="${KEEP_SNAPSHOTS}" 'NR > keep' | while read -r s; do
+		msg "Pruning ${p}@${s}"; zfs destroy -r "${p}@${s}"
 	done
 }
 
@@ -2673,9 +2680,15 @@ write_clone_state() {
 # ---------------------------------------------------------------- commands
 
 # A label is LABEL_PREFIX followed by 1-16 letters or digits. Nothing else,
-# so the derived -efi/-boot/-swap labels can never collide with a base label.
+# so the derived -efi/-boot/-swap labels can never collide with a base label,
+# and a label is never read as a pattern anywhere. The letters are spelled
+# out: a range like A-Z depends on the locale.
 valid_label() {
-	printf '%s\n' "$1" | grep -qE "^${LABEL_PREFIX}[A-Za-z0-9]{1,16}$"
+	case "$1" in "${LABEL_PREFIX}"?*) ;; *) return 1 ;; esac
+	vl_name="${1#"${LABEL_PREFIX}"}"
+	[ "${#vl_name}" -le 16 ] || return 1
+	case "$vl_name" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*) return 1 ;; esac
+	return 0
 }
 
 # Lowest unused single-letter name, for the create-clone prompt's default.
@@ -2879,6 +2892,7 @@ cmd_unregister() {
 		[ "$n" -ge 1 ] && [ "$n" -le "$i" ] || die "out of range: ${n}"
 		lbl="$(sed -n "${n}p" "${REGISTRY}" | cut -d'|' -f1)"
 	fi
+	valid_label "$lbl" || die "not a clone label: '${lbl}' (${LABEL_PREFIX} and 1-16 letters or digits)"
 	entry="$(registry_lookup "$lbl")" || die "label ${lbl} is not in the registry"
 	reg_uuid="$(registry_field "$entry" 2)"
 
@@ -2908,7 +2922,7 @@ cmd_unregister() {
 		is_source_disk "$present" && die "${present} is a member of ${POOL}; refusing"
 		assert_not_in_use "$present"
 	fi
-	zfs list -H -o name -t snapshot -d 1 "${POOL}" | sed 's/.*@//' | grep "^${lbl}-[0-9]*$" | while read -r s; do
+	zfs list -H -o name -t snapshot -d 1 "${POOL}" | sed 's/.*@//' | label_snaps "$lbl" | while read -r s; do
 		zfs destroy -r "${POOL}@${s}"
 	done
 	grep -v "^${lbl}|" "${REGISTRY}" > "${REGISTRY}.tmp" || true
@@ -3048,7 +3062,7 @@ cmd_verify() {
 	snap=""
 	if [ -f "$cv_facts" ]; then
 		cv_snap="$(sed -n 's/^snapshot=//p' "$cv_facts")"
-		cv_newest="$(zfs list -H -o name -t snapshot -d 1 "$lbl" 2>/dev/null | sed -n "s/^${lbl}@\(${lbl}-[0-9]*\)\$/\1/p" | sort -r | head -n 1)"
+		cv_newest="$(zfs list -H -o name -t snapshot -d 1 "$lbl" 2>/dev/null | sed -n "s/^${lbl}@//p" | label_snaps "$lbl" | sort -r | head -n 1)"
 		[ -z "$cv_snap" ] || [ "$cv_snap" != "$cv_newest" ] || snap="$cv_snap"
 	fi
 	if [ -n "$snap" ]; then
