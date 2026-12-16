@@ -11,6 +11,9 @@ Common questions, such as which drives can stay plugged in and what to do when s
 > [!CAUTION]
 > **This tool erases drives.** Every command that does so shows you the drive first and asks you to type a confirmation. Read what it shows. You use it at your own risk, and you should have a separate backup of your OPNsense configuration.
 
+> [!WARNING]
+> **Every clone, and every bundle you don't encrypt, contains all the secrets of the firewall it was made from:** the configuration, passwords and password hashes, VPN keys and certificates. Anyone who gets hold of the drive or the files can read them. Protect them as you protect the firewall itself, and erase a drive before you give it away or throw it out.
+
 ## What it does
 
 - Makes a bootable clone of the running system on a larger or smaller drive, and refreshes it later by sending only what changed
@@ -152,7 +155,7 @@ You pick the drive from a list and give it a name. To refresh it later, plug it 
 opn-zclone run-clone
 ```
 
-Unplug the drive when it tells you to.
+Unplug the drive when it tells you to, and keep it somewhere safe: a clone is never encrypted, and it holds every secret the firewall has.
 
 If the clone and the system no longer have a snapshot in common, for example on a drive made by `restore-bundle`, the clone cannot be refreshed. `run-clone` then says so and offers to rebuild it from scratch. The drive is not bootable until that has finished.
 
