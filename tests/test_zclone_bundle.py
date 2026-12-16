@@ -51,7 +51,43 @@ STD_PATH_LINE = 'STD_PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/lo
 HOST_UUID = "00000000-1111-4222-8333-0000000000a1"
 OTHER_UUID = "00000000-1111-4222-8333-0000000000b2"
 
+# geom disk list DISK as FreeBSD prints it, with the Mode the kernel would
+# show: r1w1e1 when something the other stand-ins show is on the drive (a
+# mount, active swap, a member of an imported pool), by the drive's name,
+# a partition, a GPT label or a glabel name, else r0w0e0. fx/mode.DISK
+# sets it instead ("none": no Mode line; "fail": geom fails). gpart's log
+# is left as it was, so that tests of what gpart was asked keep their say.
+GEOM = r'''[ "$1 $2" = "disk list" ] || exit 1
+d="$3"
+if [ -f "$FX/mode.$d" ]; then
+  m="$(cat "$FX/mode.$d")"
+  [ "$m" != fail ] || exit 1
+else
+  [ ! -f "$FX/gpart.log" ] || cp "$FX/gpart.log" "$FX/.geom-gpart.$$"
+  labels="$(gpart show -l "$d" 2>/dev/null | awk '$3 ~ /^[0-9]+$/ && $4 != "(null)" { print "gpt/" $4 }')"
+  if [ -f "$FX/.geom-gpart.$$" ]; then mv "$FX/.geom-gpart.$$" "$FX/gpart.log"; else rm -f "$FX/gpart.log"; fi
+  # A GPT label glabel puts on another drive is that drive's: of two
+  # drives with one label, /dev/gpt/ holds it for one only.
+  glabels="$(glabel status -s 2>/dev/null)"
+  names="$d $(printf '%s\n' "$glabels" | awk -v d="$d" '$3 ~ ("^" d "((p|s)[0-9]+[a-h]?)?$") { print $1 }')"
+  for l in $labels; do
+    printf '%s\n' "$glabels" | awk -v l="$l" -v d="$d" '$1 == l && $3 !~ ("^" d "((p|s)[0-9]+[a-h]?)?$") { f = 1 } END { exit f }' && names="$names $l"
+  done
+  used="$( { mount 2>/dev/null | awk '$1 ~ /^\/dev\// { print $1 }'
+             swapctl -l 2>/dev/null | awk '$1 ~ /^\/dev\// { print $1 }'
+             for p in $(zpool list -H -o name 2>/dev/null); do zpool status -P "$p" 2>/dev/null | awk '$1 ~ /^\/dev\// { print $1 }'; done
+           } | sed -e 's#^/dev/##' -e 's#\.eli$##')"
+  m=r0w0e0
+  for n in $names; do
+    printf '%s\n' "$used" | grep -qE "^${n}((p|s)[0-9]+[a-h]?)?\$" && { m=r1w1e1; break; }
+  done
+fi
+printf 'Geom name: %s\nProviders:\n1. Name: %s\n   Sectorsize: 512\n' "$d" "$d"
+[ "$m" = none ] || printf '   Mode: %s\n' "$m"
+exit 0'''
+
 STUBS = {
+    "geom": GEOM,
     "id": "echo 0",
     "logger": "exit 0",
     "hostname": "echo fw",
@@ -472,21 +508,23 @@ class PoolMembers(ZcloneCase):
                 done = self.harness("detect_source; assert_not_in_use {}; echo free".format(disk))
                 if refused:
                     self.assertEqual(done.returncode, 1, done.stdout)
-                    self.assertIn("{} is a member of an imported pool".format(disk), done.stderr)
+                    self.assertIn("{} cannot be used: it is a member of the imported pool tank ('zpool export tank' "
+                                  "releases it)".format(disk), done.stderr)
                 else:
                     self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                     self.assertIn("free", done.stdout)
 
-    def test_an_unresolvable_member_makes_destructive_checks_refuse(self):
+    def test_an_unresolvable_member_leaves_the_other_drives_to_their_own_state(self):
+        # Which drive '/dev/label/mystery' is on cannot be told; the kernel's
+        # count of opens says da5 is free and da2 is not.
         self.disks(nda0=(512, 512110190592), da2=(512, 64023257088), da5=(512, 31914983424))
         write(os.path.join(self.fx, "pools"), "zroot\nbackup\n")
         self.pool("backup", "/dev/da2p1", "/dev/label/mystery")
         write(os.path.join(self.fx, "glabel"), "gpt/zfs0  N/A  nda0p4\n")
-        done = self.harness("detect_source; assert_not_in_use da5; echo passed")
+        done = self.harness("detect_source; assert_not_in_use da5; echo passed; assert_not_in_use da2")
         self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertIn("'/dev/label/mystery'", done.stderr)
-        self.assertIn("refusing", done.stderr)
-        self.assertNotIn("passed", done.stdout)
+        self.assertIn("passed", done.stdout)
+        self.assertIn("da2 cannot be used: it is a member of the imported pool backup", done.stderr)
         # The same member in the source pool stops the command at once.
         self.pool("zroot", "/dev/nda0p4", "/dev/label/mystery")
         done = self.harness("detect_source; echo detected")
@@ -502,15 +540,16 @@ class PoolMembers(ZcloneCase):
         done = self.harness("detect_source; assert_not_in_use da1; echo da1-free; assert_not_in_use da10")
         self.assertEqual(done.returncode, 1)
         self.assertIn("da1-free", done.stdout)
-        self.assertIn("da10 is a member of an imported pool", done.stderr)
+        self.assertIn("da10 cannot be used: it is a member of the imported pool spare", done.stderr)
         # A source member on da10 does not make da1 a source disk.
         self.pool("zroot", "/dev/da10p4")
         write(os.path.join(self.fx, "status.spare"), "")
         done = self.harness("detect_source; is_source_disk da1 && echo da1-source; is_source_disk da10 && echo da10-source")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.split(), ["da10-source"])
-        done = self.harness("disk_has_mounts da1 && echo da1-mounted; disk_has_mounts da11 && echo da11-mounted")
-        self.assertEqual(done.stdout.split(), ["da11-mounted"])
+        done = self.harness("assert_not_in_use da1 && echo da1-free; assert_not_in_use da11")
+        self.assertEqual(done.stdout.split(), ["da1-free"])
+        self.assertIn("da11 cannot be used: '/dev/da11p1.eli' is mounted on '/mnt/x'; unmount it first", done.stderr)
 
 
 class HelpAndVersion(ZcloneCase):

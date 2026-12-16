@@ -22,6 +22,7 @@ from test_zclone_bundle import HOST_UUID, OTHER_UUID, SCRIPT, SH as SH_PATH, Zcl
 from test_zclone_rebuild import DATASETS, RebuildCase
 from test_zclone_stages import PLAIN_FSTAB, BundleStore
 from test_zclone_install import InstallCase
+from test_zclone_rescue import IMPORTABLE_OLD, OLD_POOL_GUID, PrimaryCase
 
 
 class StoreCase(ZcloneCase):
@@ -834,6 +835,24 @@ class NameQuestion(BundleStore):
         self.assertIn("  pool:       pool 'zroot'", done.stdout)
         self.assertEqual(self.questions(done.stdout), ["da7", "zclone-C"])
 
+    def test_an_old_system_drive_is_free_while_the_running_efi_has_its_label(self):
+        # The running system's EFI partition is mounted as /dev/gpt/efiboot0
+        # and its swap is gpt/swap0; da7 carries the same labels, but /dev/gpt/
+        # names the running drive's, and nothing holds da7 open.
+        write(os.path.join(self.fx, "glabel"), "gpt/efiboot0  N/A  nda0p1\ngpt/swap0  N/A  nda0p3\ngpt/zfs0  N/A  nda0p4\n")
+        write(os.path.join(self.fx, "mounts"), "zroot/ROOT/default on / (zfs, local, noatime, nfsv4acls)\n"
+                                               "/dev/gpt/efiboot0 on /boot/efi (msdosfs, local)\n")
+        write(os.path.join(self.fx, "swaps"), "Device:       1024-blocks     Used:\n/dev/gpt/swap0  8388608  0\n")
+        for body, answers, words in (("cmd_register da7", "C\nda7\nzclone-C\n", ["da7", "zclone-C"]),
+                                     ("cmd_erase wipe da7", "da7\nwipe da7\n", ["da7", "wipe da7"])):
+            done = self.harness(self.STOP + body, answers=answers)
+            self.assertIn("REACHED the first change on da7", done.stdout, body + done.stderr)
+            self.assertEqual(self.questions(done.stdout), words, body)
+        write(os.path.join(self.fx, "mode.da7"), "r1w1e1")
+        done = self.harness(self.STOP + "cmd_register da7", answers="C\nda7\nzclone-C\n")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("da7 cannot be used: the system holds it open (geom Mode r1w1e1)", done.stderr)
+
     def test_a_wrong_name_stops_before_anything(self):
         done = self.harness(self.STOP + "cmd_register da7", answers="C\nzclone-C\nzclone-C\n")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
@@ -1028,6 +1047,169 @@ class WipeTotal(ZcloneCase):
         self.assertIn("da1 is only partly wiped: writing stopped after 10.0 MiB of 12.0 MiB (83%), in the count of what was written, "
                       "with: the parts written do not add up to the whole drive. Data may remain", done.stderr)
 
+
+# The partitions of drives in TargetMenus, as gpart lists them (label and rawuuid).
+GPART_LIST = ('gpart() { case "$1" in list) [ -f "$FX/$2.list" ] && cat "$FX/$2.list" ;; '
+              '*) command gpart "$@" ;; esac; }; ')
+
+
+class TargetMenus(ZcloneCase):
+    """create-clone, create-store, restore-bundle and create-primary offer only the drives they would take."""
+
+    def setUp(self):
+        super().setUp()
+        self.disks(nda0=(512, 512110190592), da1=(512, 64023257088), da3=(512, 64023257088), da4=(512, 32023257088),
+                   da6=(512, 4294967296), da7=(512, 64023257088), da8=(512, 62023257088))
+        self.pool("zroot", "/dev/nda0p4")
+        write(os.path.join(self.fx, "glabel"), "gpt/zfs0  N/A  nda0p4\n")
+        write(os.path.join(self.fx, "da1.labels"), "=>  40  125045344  da1  GPT  (60G)\n  40  125045304  1  zclone-store  (60G)\n")
+        for disk, uuid in (("da3", "uuid-river"), ("da4", "uuid-elsewhere")):
+            write(os.path.join(self.fx, disk + ".labels"),
+                  "=>  40  125045344  {0}  GPT  (60G)\n  40  532480  1  zclone-River-efi  (260M)\n"
+                  "  4727848  120317536  4  zclone-River  (57G)\n".format(disk))
+            write(os.path.join(self.fx, disk + ".list"), "Geom name: {0}\n4. Name: {0}p4\n   rawuuid: {1}\n".format(disk, uuid))
+        write(os.path.join(self.state, "registry"), "zclone-River|uuid-river|4242|ident-da3|64023257088|2026-12-01 09:00:00\n")
+        write(os.path.join(self.fx, "mounts"), "zroot/ROOT/default on / (zfs, local, noatime, nfsv4acls)\n"
+                                               "/dev/da8p1 on /media/stick (msdosfs, local)\n")
+
+    STALE = ("it carries the label zclone-River of a registered clone on another drive (its rawuuid differs); "
+             "'opn-zclone clear-drive da4' clears this one, and the registered clone stays as it is")
+
+    def menu(self, kind):
+        done = self.harness(GPART_LIST + "detect_source; target_choose " + kind + "; echo \"PICKED $PICK\"", answers="1\n")
+        part = done.stderr.split("Drives left out:\n", 1)[1].split("Attached drives (potential targets):", 1)[0]
+        left = dict(line.strip().split(": ", 1) for line in part.splitlines())
+        offered = [line.split(")")[1].split()[0] for line in done.stderr.splitlines() if re.match(r"^  \d+\) ", line)]
+        return left, offered, done
+
+    def test_create_clone_offers_the_free_drive_and_says_why_not_the_others(self):
+        left, offered, done = self.menu("clone")
+        self.assertEqual(offered, ["da7"], done.stdout + done.stderr)
+        self.assertIn("PICKED da7", done.stdout)
+        self.assertEqual(left, {
+            "da1": "a bundle store; 'opn-zclone clear-drive da1' clears it for reuse",
+            "da3": "it is registered clone zclone-River; 'opn-zclone refresh-clone' refreshes it, and "
+                   "'opn-zclone forget-clone zclone-River' frees it",
+            "da4": self.STALE,
+            "da6": "target (4.0 GiB) is below the 12.0 GiB minimum",
+            "da8": "'/dev/da8p1' is mounted on '/media/stick'; unmount it first",
+            "nda0": "a drive of zroot, the running system"})
+
+    def test_a_typed_name_and_the_menu_give_one_answer(self):
+        for kind in ("clone", "store", "primary"):
+            left, offered, _ = self.menu(kind)
+            for disk in ("da1", "da3", "da4", "da6", "da7", "da8", "nda0"):
+                done = self.harness(GPART_LIST + "detect_source; target_check {} {} && echo TAKEN".format(disk, kind))
+                if disk in offered:
+                    self.assertIn("TAKEN", done.stdout, kind + " " + disk + done.stderr)
+                else:
+                    self.assertIn("{} cannot be used: {}".format(disk, left[disk]), done.stderr, kind + " " + disk)
+
+    def test_create_store_takes_a_store_and_a_small_drive(self):
+        left, offered, done = self.menu("store")
+        self.assertEqual(offered, ["da1", "da6", "da7"], done.stderr)
+        self.assertEqual(left["da3"], "it is registered clone zclone-River; 'opn-zclone forget-clone zclone-River' frees it first")
+        self.assertEqual(left["da4"], self.STALE)
+
+    def test_a_stale_label_is_never_answered_with_forget_clone(self):
+        for kind in ("clone", "store", "primary", "restore 1000000000 512"):
+            left, _, _ = self.menu(kind)
+            self.assertEqual(left["da4"], self.STALE, kind)
+
+
+class CloneTwin(ZcloneCase):
+    """refresh-clone and verify-clone refuse when another drive carries the same clone."""
+
+    def setUp(self):
+        super().setUp()
+        self.disks(nda0=(512, 512110190592), da3=(512, 64023257088), da5=(512, 64023257088), da9=(512, 31914983424))
+        self.pool("zroot", "/dev/nda0p4")
+        write(os.path.join(self.state, "registry"), "zclone-Fern|uuid-fern|9191|ident-da3|64023257088|2026-12-01 09:00:00\n")
+        write(os.path.join(self.fx, "da3.labels"), "=>  40  9  da3  GPT  (60G)\n  4727848  9  4  zclone-Fern  (57G)\n")
+        write(os.path.join(self.fx, "da3.list"), "4. Name: da3p4\n   rawuuid: uuid-fern\n")
+
+    BODY = GPART_LIST.replace('list) [ -f "$FX/$2.list" ] && cat "$FX/$2.list" ;; ',
+                              'list) [ -f "$FX/$2.list" ] && cat "$FX/$2.list" ;; show) [ $# -eq 2 ] && [ -f "$FX/$2.types" ] '
+                              '&& { cat "$FX/$2.types"; return 0; }; command gpart "$@" ;; ') + \
+        'zdb() { for a; do :; done; [ -f "$FX/zdb.${a#/dev/}" ] && cat "$FX/zdb.${a#/dev/}"; }; '
+
+    def test_a_copy_with_the_same_label_and_rawuuid(self):
+        write(os.path.join(self.fx, "da5.labels"), "=>  40  9  da5  GPT  (60G)\n  4727848  9  4  zclone-Fern  (57G)\n")
+        write(os.path.join(self.fx, "da5.list"), "4. Name: da5p4\n   rawuuid: uuid-fern\n")
+        done = self.harness(self.BODY + "identify_clone_disk da3; echo IDENTIFIED")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("da3 and da5 both carry clone zclone-Fern with the same rawuuid (uuid-fern)", done.stderr)
+
+    def test_a_copy_of_the_pool_under_another_label(self):
+        write(os.path.join(self.fx, "da9.types"), "=>  40  9  da9  GPT  (30G)\n  40  9  1  freebsd-zfs  (30G)\n")
+        write(os.path.join(self.fx, "zdb.da9p1"), "    name: 'zclone-Fern'\n    pool_guid: 9191\n")
+        done = self.harness(self.BODY + "identify_clone_disk da3; echo IDENTIFIED")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("da3 and da9 both hold the pool of clone zclone-Fern (GUID 9191)", done.stderr)
+
+    def test_a_drive_alone_is_identified(self):
+        write(os.path.join(self.fx, "da9.types"), "=>  40  9  da9  GPT  (30G)\n  40  9  1  freebsd-zfs  (30G)\n")
+        write(os.path.join(self.fx, "zdb.da9p1"), "    name: 'tank'\n    pool_guid: 91910\n")
+        done = self.harness(self.BODY + "identify_clone_disk da3; echo \"IDENTIFIED $LBL $GUID\"")
+        self.assertIn("IDENTIFIED zclone-Fern 9191", done.stdout, done.stderr)
+
+
+class NoMedia(ZcloneCase):
+    """A card reader without a card is no drive."""
+
+    def test_no_media_is_no_drive(self):
+        # da2: a card reader with no card reports a size of 0; cd0: no disc, and diskinfo fails.
+        self.disks(nda0=(512, 512110190592), da2=(512, 0), da3=(512, 31914983424))
+        write(os.path.join(self.fx, "disks"), "nda0 da2 da3 cd0\n")
+        done = self.harness('diskinfo() { [ "$1" != cd0 ] || { echo "diskinfo: /dev/cd0: Device not configured" >&2; return 1; }; '
+                            'command diskinfo "$@"; }; for d in nda0 da2 da3 cd0; do disk_exists $d && echo $d; done; need_disk cd0')
+        self.assertEqual(done.stdout.split(), ["nda0", "da3"], done.stderr)
+        self.assertIn("no such drive: 'cd0'", done.stderr)
+
+
+class TwoStores(ZcloneCase):
+    """With two store drives attached, nothing is mounted by the shared label."""
+
+    def setUp(self):
+        super().setUp()
+        self.disks(nda0=(512, 512110190592), da1=(512, 64023257088), da2=(512, 128023257088))
+        for disk in ("da1", "da2"):
+            write(os.path.join(self.fx, disk + ".labels"),
+                  "=>  40  9  {0}  GPT  (60G)\n  40  9  1  zclone-store  (60G)\n".format(disk))
+
+    def test_two_stores_are_refused_and_one_is_named(self):
+        for body in ("store_automount", "cmd_store mount", "CMD_GIVEN=wipe-store; cmd_erase wipe"):
+            done = self.harness('STORE_MNT="$FX/storemnt"; ' + body)
+            self.assertEqual(done.returncode, 1, body + done.stdout + done.stderr)
+            self.assertIn("the drives da1 da2 are all bundle stores (labelled zclone-store); attach only the one to use", done.stderr)
+        os.remove(os.path.join(self.fx, "da1.labels"))
+        done = self.harness("one_store_disk && echo \"ONE $SD\"")
+        self.assertEqual(done.stdout, "ONE da2\n", done.stderr)
+
+    def test_the_store_is_mounted_by_its_own_partition(self):
+        with open(SCRIPT) as handle:
+            text = handle.read()
+        self.assertNotIn('mount -t ufs -o noatime "/dev/gpt/${STORE_LABEL}"', text)
+        self.assertEqual(text.count('mount -t ufs -o noatime "/dev/${SD}p1" "${STORE_MNT}"'), 2)
+
+class MirrorHalf(PrimaryCase):
+    """create-primary onto one half of an old zroot mirror: the other half is another system's drive."""
+
+    def test_the_other_half_is_refused_though_it_shares_the_pool_guid(self):
+        # zdb cannot read da9's label; zpool import shows both halves.
+        self.disks(da0=(512, 8053063680), da1=(512, 64023257088), nda0=(512, 21474836480), da7=(512, 64023257088),
+                   da9=(512, 21474836480))
+        self.fx_write("importable", IMPORTABLE_OLD.replace("\tzroot       ONLINE\n\t  nda0p4    ONLINE\n",
+                      "\tzroot       ONLINE\n\t  mirror-0  ONLINE\n\t    nda0p4  ONLINE\n\t    da9p4   ONLINE\n"))
+        done = self.primary("nda0\nzroot\n")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("da9 holds a pool named zroot; remove that disk, or clear it first", done.stderr)
+        self.assertNotIn("REACHED", done.stdout)
+
+    def test_the_target_alone_in_zpool_import_is_its_own(self):
+        done = self.primary("nda0\nzroot\n")
+        self.assertIn("REACHED partition_target nda0", done.stdout, done.stderr)
+        self.assertIn(str(OLD_POOL_GUID), IMPORTABLE_OLD)
 
 # Drives as files: /dev/NAME is fx/dev.NAME for dd (both ways) and
 # device_head; the scrub finds nothing.

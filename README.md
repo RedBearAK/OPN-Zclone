@@ -24,7 +24,7 @@ Common questions, such as which drives can stay plugged in and what to do when s
 - Keeps a set number of bundles, and can run unattended from the OPNsense cron page
 - Keeps a clone drive that was left plugged in from being mounted over the running system at startup
 - Overwrites a drive with zeros before it leaves your hands, or clears it quickly for reuse
-- Refuses drives that belong to the running system or are in use
+- Refuses drives that belong to the running system or are in use (anything the system holds open: a mount, swap, a pool, an encrypted device)
 
 It always copies the system it is running on. To copy a clone, boot from it.
 

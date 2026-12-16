@@ -226,7 +226,8 @@ class OldNames(ZcloneCase):
     def test_restore_bundle_stock_is_primary(self):
         body = ('assert_source_ok() { :; }; warn_if_no_hook() { :; }; restore_pick_bundle() { BUNDLE="$FX"; }; '
                 'bundle_load() { b="$1"; m_alloc=1; m_sec=512; }; verify_bundle() { :; }; bundle_features() { :; }; '
-                'manifest_get() { echo 1; }; POOL=zroot; CMD=restore-bundle; cmd_restore OPTION da99')
+                'manifest_get() { echo 1; }; wait_for_new_disk() { die "would wait for a new drive"; }; '
+                'POOL=zroot; CMD=restore-bundle; cmd_restore OPTION da99')
         stock = self.harness(body.replace("OPTION", "--stock"))
         primary = self.harness(body.replace("OPTION", "--primary"))
         self.assertEqual((stock.returncode, stock.stdout, stock.stderr), (primary.returncode, primary.stdout, primary.stderr))
