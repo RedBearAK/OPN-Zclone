@@ -67,6 +67,33 @@ Running the install line again does no harm: it changes only what is missing or 
 
 On plain FreeBSD (not OPNsense) the same line installs only the command, without the boot guard and the cron action. Plain FreeBSD is untested.
 
+### When the firewall can't look up names
+
+Only the download needs DNS. Making clones and bundles needs no network at all. If the install line stops with "Transient resolver failure" or another resolver error, there are two ways around it.
+
+**The firewall still reaches the internet:** use a public DNS server for the download, then put the firewall's own setting back. Quad9 (`9.9.9.9`) is the example here; any public DNS server your network lets through will do.
+
+```
+cp -p /etc/resolv.conf /tmp/resolv.conf.saved
+echo "nameserver 9.9.9.9" > /etc/resolv.conf
+fetch -o /tmp/opn-zclone https://github.com/RedBearAK/OPN-Zclone/releases/latest/download/opn-zclone && sh /tmp/opn-zclone install
+cp -p /tmp/resolv.conf.saved /etc/resolv.conf
+```
+
+Run the last line even if the download fails. OPNsense writes this file itself, so its DNS settings in the web interface are not changed. `opn-zclone update` works the same way: use it in place of the third line.
+
+**The firewall has no internet access:** download `opn-zclone` from the [newest release](https://github.com/RedBearAK/OPN-Zclone/releases/latest) on another computer and copy it over. With SSH turned on in OPNsense, and the firewall's own address in place of `192.168.1.1`:
+
+```
+scp opn-zclone root@192.168.1.1:/tmp/
+```
+
+Then, in the firewall's shell:
+
+```
+sh /tmp/opn-zclone install
+```
+
 ### Why the boot guard matters
 
 OPNsense imports every ZFS pool it finds when it starts, and mounts what is in them. With a clone plugged in, the clone's `/var/log`, `/tmp` and other folders can end up mounted over those of the running system. The guard runs early in the startup and takes such pools out again. It is part of the system, so clones made after it is installed carry it too.
