@@ -4809,7 +4809,7 @@ tail ${ww_full} ${ww_tail}"
 	done <<EOF
 ${ww_plan}
 EOF
-	[ "$ww_done" -eq "$3" ] || wipe_failed "$1" "$ww_done" "$3"
+	[ "$ww_done" -eq "$3" ] || { ZW_ERR="the parts written do not add up to the whole drive"; wipe_failed "$1" "$ww_done" "$3"; }
 	WIPE_DISK=""
 	WIPE_TOOK=$(($(date +%s) - ww_t0))
 }

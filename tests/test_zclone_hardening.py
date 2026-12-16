@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from test_zclone_bundle import HOST_UUID, OTHER_UUID, SCRIPT, SH as SH_PATH, ZcloneCase, write
 from test_zclone_rebuild import DATASETS, RebuildCase
 from test_zclone_stages import PLAIN_FSTAB, BundleStore
+from test_zclone_install import InstallCase
 
 
 class StoreCase(ZcloneCase):
@@ -973,6 +974,59 @@ class ScriptCheck(ZcloneCase):
                 (self.GOOD.replace("echo ready", "if then fi ("), "does not pass the shell's syntax check"),
                 (self.GOOD.replace("#!/bin/sh", "<!DOCTYPE html>"), "is not a shell script")):
             self.assertIn(says, self.check(text), says)
+
+
+class UpdateRecheck(InstallCase):
+    """update asks once more for other runs after its question: one may have started while it waited."""
+
+    NEWER = "20261216.4"
+
+    def setUp(self):
+        super().setUp()
+        self.be_opnsense()
+        self.first_install()
+        self.new_text = self.variant(self.NEWER, entries=((self.NEWER, "a later change"),))
+
+    def update(self, answers):
+        return self.run_file(self.installed, "update", answers=answers)
+
+    def assert_unchanged(self):
+        self.assertEqual(self.read(self.installed), self.text)
+        self.assertFalse(os.path.exists(self.previous))
+        self.assert_no_leftovers()
+
+    def ps_from_call(self, first):
+        # FreeBSD's ps as the other run would show it, from call FIRST on.
+        write(os.path.join(self.bin, "ps"),
+              '#!/bin/sh\nn=$(($(cat "$FX/ps.count" 2>/dev/null || echo 0) + 1)); echo "$n" > "$FX/ps.count"\n'
+              '[ "$n" -lt {} ] || echo " 5151  5100 /bin/sh /usr/local/sbin/opn-zclone create-clone da3"\n'.format(first))
+        os.chmod(os.path.join(self.bin, "ps"), 0o755)
+
+    def test_a_run_started_during_the_question_stops_the_update(self):
+        self.publish(self.new_text)
+        self.ps_from_call(99)
+        declined = self.update(answers="no\n")
+        self.assertEqual(declined.returncode, 1, declined.stdout + declined.stderr)
+        with open(os.path.join(self.fx, "ps.count")) as handle:
+            before_question = int(handle.read())
+        os.remove(os.path.join(self.fx, "ps.count"))
+        self.ps_from_call(before_question + 1)
+        done = self.update(answers="yes\n")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("Install opn-zclone", done.stdout)
+        self.assertIn("  5151: /bin/sh /usr/local/sbin/opn-zclone create-clone da3", done.stderr)
+        self.assert_unchanged()
+
+
+class WipeTotal(ZcloneCase):
+    """wipe_write compares what it wrote with the drive's size, whatever the plan said."""
+
+    def test_a_plan_that_misses_a_part_is_a_failure(self):
+        done = self.harness('disk_geometry() { echo 512 12582912; }; zero_write() { ZW_DONE=$3; ZW_ERR=""; }; WIPE_USED=""; '
+                            'wipe_plan() { cat > /dev/null; echo "rest 0 $(($1 - 3))"; echo "rest 10 1"; }; wipe_write da1')
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("da1 is only partly wiped: writing stopped after 10.0 MiB of 12.0 MiB (83%), in the rest of the drive, "
+                      "with: the parts written do not add up to the whole drive. Data may remain", done.stderr)
 
 
 # Drives as files: /dev/NAME is fx/dev.NAME for dd (both ways) and
