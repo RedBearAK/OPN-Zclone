@@ -1111,6 +1111,21 @@ class TargetMenus(ZcloneCase):
         self.assertEqual(left["da3"], "it is registered clone zclone-River; 'opn-zclone forget-clone zclone-River' frees it first")
         self.assertEqual(left["da4"], self.STALE)
 
+    def test_a_drive_taken_into_use_at_the_question_is_not_erased(self):
+        # da7 is free when chosen; while the question waits, something opens it.
+        body = (GPART_LIST + 'disk_exists() { true; }; partition_target() { echo "REACHED partition_target $1"; exit 0; }; '
+                'confirm_exact() { printf "Type exactly \\"%s\\": " "$1"; read -r ans; [ "$ans" = "$1" ] || die "aborted by user"; '
+                'echo r1w0e1 > "$FX/mode.da7"; }; detect_source; ')
+        for command, answers in (("cmd_register da7", "Pine\nzclone-Pine\n"), ("cmd_store init da7", "zclone-store\n"),
+                                 ("cmd_primary da7", "zroot\n")):
+            write(os.path.join(self.fx, "mode.da7"), "r0w0e0")
+            done = self.harness(body.replace("detect_source; ", "detect_source; " + ("POOL=zclone-K; assert_source_ok() { :; }; refuse_stock_labels() { :; }; " if "primary" in command else "")) + command,
+                                answers=answers)
+            self.assertEqual(done.returncode, 1, command + done.stdout + done.stderr)
+            self.assertIn("da7 cannot be used: the system holds it open (geom Mode r1w0e1)", done.stderr, command)
+            self.assertIn("nothing was changed", done.stderr, command)
+            self.assertNotIn("REACHED", done.stdout, command)
+
     def test_a_stale_label_is_never_answered_with_forget_clone(self):
         for kind in ("clone", "store", "primary", "restore 1000000000 512"):
             left, _, _ = self.menu(kind)
