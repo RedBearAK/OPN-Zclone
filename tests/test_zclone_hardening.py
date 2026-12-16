@@ -936,13 +936,16 @@ class ClaimsCovered(StoreCase):
         write(install_tmp, "half a script")
         write(os.path.join(self.bin, "umount"), '#!/bin/sh\necho "umount $*" >> "$FX/umount.log"\n')
         os.chmod(os.path.join(self.bin, "umount"), 0o755)
-        done = self.harness('INSTALL_TMP="{}"; sleep 30 & RECV_STATUS_PID=$!; echo "$RECV_STATUS_PID" > "$FX/status.pid"; '
+        done = self.harness('INSTALL_TMP="{}"; sleep 120 >/dev/null 2>&1 & RECV_STATUS_PID=$!; echo "$RECV_STATUS_PID" > "$FX/status.pid"; '
                             'STORE_MNT="$FX/storemnt"; WIPE_MOUNTED=1; exit 1'.format(install_tmp))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertFalse(os.path.exists(install_tmp))
         with open(os.path.join(self.fx, "status.pid")) as handle:
             pid = int(handle.read())
-        self.assertFalse(running(pid), "the status lines' process still runs")
+        alive = running(pid)
+        if alive:
+            os.kill(pid, 15)
+        self.assertFalse(alive, "the status lines' process still runs")
         with open(os.path.join(self.fx, "umount.log")) as handle:
             self.assertIn("umount " + os.path.join(self.fx, "storemnt"), handle.read())
 
