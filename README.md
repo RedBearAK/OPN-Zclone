@@ -337,6 +337,18 @@ opn-zclone has no uninstall command. As root, in the shell:
 
 Unless you add `--wipe` or `--clear`, your clone drives and your bundle store are not touched by any of this. A clone drive stays bootable; a bundle store keeps its bundles.
 
+## Running the tests
+
+The tests are in the `tests` folder. They run the script itself in a shell, against stand-ins for the FreeBSD tools it calls (`zfs`, `zpool`, `gpart`, `diskinfo` and the rest). The stand-ins answer from files in a temporary folder, so no drive is touched and no root is needed.
+
+They need Python 3, with nothing beyond its standard library, and a POSIX sh: dash when it is installed, `/bin/sh` otherwise. Install dash for a full run: where `/bin/sh` is bash, two tests of a check that is interrupted fail. Some stand-ins use the GNU forms of `stat`, `sed` and `date`, so the tests run on Linux, not on FreeBSD or macOS.
+
+From the top of the repository:
+
+```
+python3 -m unittest discover -s tests
+```
+
 ## Names
 
 The script was called `zclone` before it was published, and the things it creates still are: drive labels start with `zclone-`, bundles are in `zclone-bundles`, and its records are in `/var/db/zclone`. It has no connection with other projects called zclone.
