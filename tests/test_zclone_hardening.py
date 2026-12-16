@@ -16,7 +16,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from test_zclone_bundle import HOST_UUID, OTHER_UUID, SCRIPT, ZcloneCase, write
+from test_zclone_bundle import HOST_UUID, OTHER_UUID, SCRIPT, SH as SH_PATH, ZcloneCase, write
 from test_zclone_rebuild import DATASETS, RebuildCase
 from test_zclone_stages import PLAIN_FSTAB, BundleStore
 
@@ -647,6 +647,138 @@ case "$1" in''', 1))
             text = handle.read()
         primary = text[text.index("cmd_primary() {"):]
         self.assertLess(primary.index("remove_leftover_oneshots"), primary.index('zfs snapshot -r'))
+
+
+GUARD_ZPOOL = r'''echo "zpool $*" >> "$FX/guard.log"
+case "$1" in
+  list) case "$*" in
+          "list -H -o name") cut -f1 "$FX/guard.pools" ;;
+          *altroot*) for a; do :; done; awk -F'\t' -v p="$a" '$1 == p { print $2 }' "$FX/guard.pools" ;;
+        esac ;;
+  export) for a; do :; done
+          if [ "$2" = -f ]; then grep -qx "$a" "$FX/guard.busy_force" 2>/dev/null && exit 1
+          else grep -qx "$a" "$FX/guard.busy" 2>/dev/null && exit 1; fi ;;
+esac
+exit 0'''
+
+GUARD_ZFS = r'''echo "zfs $*" >> "$FX/guard.log"
+case "$1" in
+  list) for a; do :; done; grep -e "^$a\$" -e "^$a/" "$FX/guard.datasets" ;;
+esac
+exit 0'''
+
+
+class GuardAtBoot(ZcloneCase):
+    """The boot guard itself, run with stand-ins for mount, zpool, zfs and logger as OPNsense's early stage would."""
+
+    def setUp(self):
+        super().setUp()
+        path = os.path.join(self.fx, "opnsense-version")
+        write(path, "#!/bin/sh\necho 'OPNsense 26.7.10_2'\n")
+        os.chmod(path, 0o755)
+        write(os.path.join(self.fx, "rc"), "zpool import -Na\nzfs mount -va\n/usr/local/etc/rc.syshook early\n")
+        done = self.run_zclone("install-guard")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.hook = os.path.join(self.fx, "rc.syshook.d", "early", "00-zclone-guard")
+        self.guard_bin = os.path.join(self.tmp, "guard-bin")
+        os.makedirs(self.guard_bin)
+        for tool in ("awk", "sort", "cut", "grep", "cat"):
+            os.symlink(shutil.which(tool), os.path.join(self.guard_bin, tool))
+        for name, body in (("zpool", GUARD_ZPOOL), ("zfs", GUARD_ZFS),
+                           ("mount", 'cat "$FX/guard.mounts"'), ("logger", 'echo "logger $*" >> "$FX/guard.log"')):
+            write(os.path.join(self.guard_bin, name), "#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(self.guard_bin, name), 0o755)
+
+    def boot(self, root, pools, datasets=(), busy=(), busy_force=()):
+        write(os.path.join(self.fx, "guard.mounts"),
+              "{} on / (zfs, local, noatime, nfsv4acls)\ndevfs on /dev (devfs)\n/dev/gpt/efiboot0 on /boot/efi (msdosfs, local)\n".format(root))
+        write(os.path.join(self.fx, "guard.pools"), "".join("{}\t{}\n".format(p, a) for p, a in pools))
+        write(os.path.join(self.fx, "guard.datasets"), "".join(d + "\n" for d in datasets))
+        write(os.path.join(self.fx, "guard.busy"), "".join(b + "\n" for b in busy))
+        write(os.path.join(self.fx, "guard.busy_force"), "".join(b + "\n" for b in busy_force))
+        write(os.path.join(self.fx, "guard.log"), "")
+        done = subprocess.run([SH_PATH, self.hook], capture_output=True, text=True, timeout=30,
+                              env={"PATH": self.guard_bin, "FX": self.fx})
+        with open(os.path.join(self.fx, "guard.log")) as handle:
+            return done, handle.read().splitlines()
+
+    def test_attached_clones_are_exported_and_the_rest_left(self):
+        done, log = self.boot("zroot/ROOT/default", [
+            ("zroot", "-"), ("zclone-A", "-"), ("tank", "-"), ("zclone-B", "/mnt/zclone"), ("zclone-spare7", "-")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        exports = [line for line in log if line.startswith("zpool export")]
+        self.assertEqual(exports, ["zpool export zclone-A", "zpool export zclone-spare7"])
+        self.assertIn("logger -t zclone-guard exported pool zclone-A (attached clone, not the boot pool)", log)
+        self.assertEqual(log[-1], "zfs mount -a")
+
+    def test_booted_from_a_clone_the_stock_pool_is_exported(self):
+        done, log = self.boot("zclone-A/ROOT/default", [("zclone-A", "-"), ("zroot", "-"), ("zclone-C", "-")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([line for line in log if line.startswith("zpool export")],
+                         ["zpool export zroot", "zpool export zclone-C"])
+
+    def test_a_busy_pool_is_unmounted_deepest_first_then_forced(self):
+        datasets = ["zclone-A", "zclone-A/ROOT", "zclone-A/ROOT/default", "zclone-A/var", "zclone-A/var/log",
+                    "zclone-A/tmp", "zclone-AB/var"]
+        done, log = self.boot("zroot/ROOT/default", [("zroot", "-"), ("zclone-A", "-")], datasets, busy=["zclone-A"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        unmounts = [line.split()[-1] for line in log if line.startswith("zfs unmount -f")]
+        self.assertEqual(unmounts, sorted(datasets[:6], reverse=True))
+        self.assertIn("zpool export -f zclone-A", log)
+        self.assertIn("logger -t zclone-guard force-exported pool zclone-A after unmounting its datasets", log)
+
+    def test_it_never_fails_the_boot(self):
+        done, log = self.boot("zroot/ROOT/default", [("zroot", "-"), ("zclone-A", "-")], ["zclone-A"],
+                              busy=["zclone-A"], busy_force=["zclone-A"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("logger -t zclone-guard FAILED to export pool zclone-A; its datasets may be mounted over the "
+                      "running system", log)
+        write(os.path.join(self.fx, "guard.mounts"), "/dev/ada0p2 on / (ufs, local)\n")
+        done = subprocess.run([SH_PATH, self.hook], capture_output=True, text=True, timeout=30,
+                              env={"PATH": self.guard_bin, "FX": self.fx})
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_its_new_file_is_never_in_the_early_folder_and_goes_on_failure(self):
+        os.remove(self.hook)
+        early = os.path.dirname(self.hook)
+        done = self.harness('chmod() {{ for f in "{0}"/* "{0}"/.[!.]*; do [ ! -e "$f" ] || echo "$f"; done '
+                            '> "$FX/early.listing"; return 1; }}; cmd_hook'.format(early))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        with open(os.path.join(self.fx, "early.listing")) as handle:
+            self.assertEqual(handle.read(), "")
+        self.assertEqual(os.listdir(early), [])
+        self.assertEqual(os.listdir(os.path.dirname(early)), ["early"])
+
+
+class StoreMountUndone(ZcloneCase):
+    """create-store: a stop after its own mount unmounts the store again."""
+
+    def test_a_stop_after_the_mount_unmounts(self):
+        self.disks(nda0=(512, 512110190592), da7=(512, 64023257088))
+        write(os.path.join(self.bin, "umount"), '#!/bin/sh\necho "umount $*" >> "$FX/umount.log"\n')
+        mount = os.path.join(self.bin, "mount")
+        write(mount, '#!/bin/sh\n[ $# -eq 0 ] && exec cat "$FX/mounts"\necho "mount $*" >> "$FX/mount.log"\n')
+        done = self.harness('STORE_MNT="$FX/storemnt"; disk_exists() { true; }; detect_source; '
+                            'store_put_rescue() { kill -TERM $$; }; cmd_store init da7', answers="zclone-store\n")
+        self.assertEqual(done.returncode, 143, done.stdout + done.stderr)
+        with open(os.path.join(self.fx, "mount.log")) as handle:
+            self.assertIn("/dev/da7p1", handle.read())
+        with open(os.path.join(self.fx, "umount.log")) as handle:
+            self.assertIn("umount {}".format(os.path.join(self.fx, "storemnt")), handle.read())
+
+
+class OnExitExport(ZcloneCase):
+    """on_exit says what it is about to do before an export that can hang on a pulled drive."""
+
+    def test_the_export_is_announced_with_what_to_do_if_it_hangs(self):
+        write(os.path.join(self.fx, "pools"), "zroot\nzclone-Q\n")
+        done = self.harness('detect_source; IMPORTED_POOL=zclone-Q; STEP="receive"; false')
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        before, after = done.stdout.split("Exporting zclone-Q, which this run had imported.", 1)
+        self.assertIn("FAILED (exit 1) during: receive", before)
+        self.assertIn("If its drive was pulled out, this does not end and cannot be stopped: then restart the "
+                      "firewall without that drive.", after)
+        self.assertIn("exported zclone-Q, which this run had imported", after)
 
 
 # Drives as files: /dev/NAME is fx/dev.NAME for dd (both ways) and

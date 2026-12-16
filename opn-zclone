@@ -305,6 +305,7 @@ on_exit() {
 	fi
 	# install, update: a file being put in place, and the private work folder.
 	[ -z "${INSTALL_TMP:-}" ] || rm -f "${INSTALL_TMP}"
+	[ -z "${HOOK_TMP:-}" ] || rm -f "${HOOK_TMP}"
 	[ -z "${ACTION_TMP:-}" ] || rm -f "${ACTION_TMP}"
 	case "${WORK_DIR:-}" in */opn-zclone-work.*) rm -rf "${WORK_DIR}" ;; esac
 	# restore: the status lines of a receive; system_text: the boot
@@ -3209,7 +3210,12 @@ cmd_hook() {
 	[ $# -eq 0 ] || usage "too many arguments"
 	is_opnsense || die "the boot guard is for OPNsense, whose ${RC} imports every pool it finds at boot; this system is not OPNsense ('${OPNSENSE_VERSION_TOOL}' is missing), so nothing was installed"
 	mkdir -p "${HOOK_DIR}"
-	tmp="${HOOK}.tmp.$$"
+	# The new guard is written beside the early folder, not in it: at boot
+	# rc.syshook runs every file in that folder, whatever its name (a
+	# leftover .tmp file too). The same file system, so the rename stays
+	# atomic; on_exit removes the file when the run stops before it.
+	tmp="${HOOK_DIR%/*}/.zclone-guard.new.$$"
+	HOOK_TMP="$tmp"
 	cat > "$tmp" <<EOF
 #!/bin/sh
 # zclone-guard ${HOOK_VERSION} - installed by opn-zclone ${VERSION}; reinstall with 'opn-zclone install-guard'.
@@ -3256,6 +3262,7 @@ exit 0
 EOF
 	chmod 0755 "$tmp"
 	mv "$tmp" "${HOOK}"
+	HOOK_TMP=""
 	log "hook: installed ${HOOK} (zclone-guard ${HOOK_VERSION})"
 
 	# Report where rc runs the early syshook relative to its ZFS mount, so
@@ -4938,12 +4945,14 @@ cmd_store() {
 		newfs -U -L "${STORE_LABEL}" "/dev/${d}p1" >/dev/null
 		mkdir -p "${STORE_MNT}"
 		mount -t ufs -o noatime "/dev/${d}p1" "${STORE_MNT}"
+		AUTOMOUNTED=1    # a stop from here on unmounts it again (on_exit, store_release)
 		mkdir -p "${STORE_MNT}/${BUNDLE_SUBDIR}"
 		chmod 0700 "${STORE_MNT}/${BUNDLE_SUBDIR}"
 		printf 'opn-zclone bundle store, created %s on %s\nBundles live in %s/. Linux reads this drive read-only: mount -t ufs -o ro,ufstype=ufs2 /dev/sdXN /mnt\nA firewall whose drive died: start OPNsense'"'"'s installer image, log in as root, take the shell, then:\n  mount -o ro /dev/gpt/%s /mnt\n  sh /mnt/opn-zclone rescue\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$(hostname)" "${BUNDLE_SUBDIR}" "${STORE_LABEL}" > "${STORE_MNT}/README.txt"
 		store_put_rescue "${STORE_MNT}" || warn "could not put opn-zclone at the top of the store for 'rescue'"
 		sync
 		umount "${STORE_MNT}"
+		AUTOMOUNTED=0
 		log "store: formatted ${d} as ${STORE_LABEL}"
 		step "done"
 		msg "==> ${d} is now a bundle store (${STORE_LABEL}), unmounted; safe to unplug."
