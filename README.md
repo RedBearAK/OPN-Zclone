@@ -8,6 +8,7 @@ If you know Carbon Copy Cloner on the Mac, this is the same idea for OPNsense, i
 
 Common questions, such as which drives can stay plugged in and what to do when something broke, are answered in the [FAQ](FAQ.md).
 
+> [!CAUTION]
 > **This tool erases drives.** Every command that does so shows you the drive first and asks you to type a confirmation. Read what it shows. You use it at your own risk, and you should have a separate backup of your OPNsense configuration.
 
 ## What it does
@@ -226,10 +227,12 @@ The store is mounted for the run and unmounted afterwards. You can also give a f
 | Encrypt to an `age` key, for unattended runs | `opn-zclone create-bundle --recipient AGEKEY` |
 | Delete older bundles when space runs out | `opn-zclone create-bundle --auto-prune` |
 
-**An unencrypted bundle contains every secret the firewall has:** the configuration, VPN keys, certificates and password hashes. Only root can read it on the firewall, but anyone who holds the drive can. Even with encryption, the `manifest` file stays readable and shows the host name and serial numbers.
+> [!WARNING]
+> **An unencrypted bundle contains every secret the firewall has:** the configuration, VPN keys, certificates and password hashes. Only root can read it on the firewall, but anyone who holds the drive can. Even with encryption, the `manifest` file stays readable and shows the host name and serial numbers.
 
 ### Restoring a bundle
 
+> [!NOTE]
 > Restoring has been tested on a real firewall, where the restored drive matched the running system. Starting from a restored drive has been tested in a virtual machine.
 
 On a running OPNsense system with `opn-zclone` installed, with the store and the new drive plugged in:
@@ -244,7 +247,8 @@ You choose the bundle, then the drive. The checksums are verified before the dri
 
 `rescue` puts a bundle onto a new internal drive from OPNsense's own installer stick. It needs no network, no second computer and no clone.
 
-**Do this once, while the firewall still works:** run `opn-zclone create-bundle` with version 20261215.6 or newer. That puts a copy of the script at the top of the store, and a copy of `age` too when the bundle is encrypted. A store that only has bundles from older versions lacks it. Keep an installer stick with the store: the "serial" or "vga" image from [opnsense.org](https://opnsense.org/download/), of the same release as the bundle or newer.
+> [!IMPORTANT]
+> **Do this once, while the firewall still works:** run `opn-zclone create-bundle` with version 20261215.6 or newer. That puts a copy of the script at the top of the store, and a copy of `age` too when the bundle is encrypted. A store that only has bundles from older versions lacks it. Keep an installer stick with the store: the "serial" or "vga" image from [opnsense.org](https://opnsense.org/download/), of the same release as the bundle or newer.
 
 When the drive has died:
 
@@ -264,9 +268,11 @@ When the drive has died:
 
 A bundle encrypted with a passphrase asks for it twice: once as a test before anything is erased, and again for the copy. A bundle encrypted to a key needs `--identity FILE` at the end of the second line, with the key file on another stick. Mount that stick first, on a folder you make under `/tmp`; the rest of the installer system is read-only.
 
-**If the old drive is still in the firewall,** do not start with it attached. In a test, the firewall then ran the old drive's system, although it was started from the restored drive. `rescue` names such a drive before it begins and again at the end. Disconnect it, switch it off in the BIOS, or erase it with the command that `rescue` prints, in the same shell, before you shut down.
+> [!WARNING]
+> **If the old drive is still in the firewall,** do not start with it attached. In a test, the firewall then ran the old drive's system, although it was started from the restored drive. `rescue` names such a drive before it begins and again at the end. Disconnect it, switch it off in the BIOS, or erase it with the command that `rescue` prints, in the same shell, before you shut down.
 
-**If the new firewall is a different machine,** check which network port is LAN and which is WAN before you connect the cables. OPNsense remembers ports by name, and the same name can be another socket on another board.
+> [!IMPORTANT]
+> **If the new firewall is a different machine,** check which network port is LAN and which is WAN before you connect the cables. OPNsense remembers ports by name, and the same name can be another socket on another board.
 
 `rescue` has been tested in a virtual machine, not yet on a real firewall.
 
