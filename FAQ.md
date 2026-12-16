@@ -214,13 +214,7 @@ opn-zclone cleanup-clone
 
 If a command hangs because the drive was pulled out while it was in use, restart the firewall with that drive unplugged.
 
-A power failure during `create-bundle` or `create-primary` can also leave a snapshot on the firewall, which goes on using space. Nothing else is wrong with it. To look for one:
-
-```
-zfs list -t snapshot | grep -E '@(bundle|primary)-'
-```
-
-If that shows any while no copy is running, remove each one with `zfs destroy -r` and its name from the pool, for example `zfs destroy -r zroot@bundle-20261215174500`.
+A power failure during `create-bundle` or `create-primary` can also leave a snapshot on the firewall, such as `zroot@bundle-20261215174500`, which goes on using space. Nothing else is wrong with it. `opn-zclone status` lists such snapshots, and the next `create-bundle` or `create-primary` removes them when it starts, unless another run of opn-zclone is active then or the snapshot has a hold.
 
 ## Trusting the copy
 

@@ -583,6 +583,72 @@ class LostLabelSnapshot(RebuildCase):
             return handle.read()
 
 
+class LeftoverOneShots(StoreCase):
+    """Snapshots of create-bundle and create-primary left by a power cut: listed, and removed at the next start."""
+
+    LEFT = ["zroot@bundle-20261201031500", "zroot@primary-20261130224500"]
+    KEPT = ["zroot@bundle-2026120103150", "zroot@bundle-20261201031500x", "zroot@bundle-manual",
+            "zroot@zclone-A-20261201031500", "zroot@primary-20261202010101", "zroot@Bundle-20261203000000",
+            "zroot@2026-12-01-upgrade"]
+    HELD = "zroot@primary-20261202010101"
+
+    def setUp(self):
+        super().setUp()
+        write(os.path.join(self.fx, "snaps"), "\n".join(self.KEPT[:3] + [self.LEFT[0]] + self.KEPT[3:] + [self.LEFT[1]]) + "\n")
+        write(os.path.join(self.fx, "hold." + self.HELD), "{}\tkeep\tTue Dec  2 01:02 2026\n".format(self.HELD))
+        zfs = os.path.join(self.bin, "zfs")
+        with open(zfs) as handle:
+            body = handle.read()
+        write(zfs, body.replace('case "$1" in', '''case "$*" in
+  "list -H -o name -t snapshot -d 1 zroot"*) grep "^zroot@" "$FX/snaps"; exit 0 ;;
+  "list -H -o name,used,creation -t snapshot -d 1"*) grep "^zroot@" "$FX/snaps" | sed 's/$/\t1M\tMon Dec  1 2026/'; exit 0 ;;
+  "holds -r -H "*) for a; do :; done; [ -f "$FX/hold.$a" ] && cat "$FX/hold.$a"; exit 0 ;;
+esac
+case "$1" in''', 1))
+        self.ps("")
+
+    def ps(self, others):
+        write(os.path.join(self.fx, "ps"), "    1     0 /sbin/init --\n  300     1 /usr/sbin/cron -s\n" + others)
+        write(os.path.join(self.bin, "ps"), '#!/bin/sh\ncat "$FX/ps"\n')
+        os.chmod(os.path.join(self.bin, "ps"), 0o755)
+
+    def snaps(self):
+        with open(os.path.join(self.fx, "snaps")) as handle:
+            return [line for line in handle.read().split() if line]
+
+    def test_status_lists_them(self):
+        done = self.run_zclone("status")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        part = done.stdout.split("did not end (the next of either removes them):\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(part.split(), [self.LEFT[0], self.HELD, self.LEFT[1]])
+
+    def test_create_bundle_removes_them_at_its_start_and_logs_it(self):
+        done = self.run_zclone("create-bundle", self.store, "--keep", "all")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.snaps(), self.KEPT)
+        with open(os.path.join(self.state, "zclone.log")) as handle:
+            log = handle.read()
+        for name in self.LEFT:
+            self.assertIn("removed '{}', a snapshot left by an earlier run".format(name), log)
+        self.assertIn("'{}' has a hold".format(self.HELD), done.stdout)
+
+    def test_with_another_run_active_they_are_left_alone_and_nothing_is_refused(self):
+        self.ps("  4410     1 /bin/sh /usr/local/sbin/opn-zclone create-bundle --keep 3\n")
+        done = self.run_zclone("create-bundle", self.store, "--keep", "all")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("another opn-zclone run is active, so these snapshots of an earlier run were left alone", done.stdout)
+        self.assertEqual(sorted(self.snaps()), sorted(self.KEPT + self.LEFT))
+
+    def test_create_primary_removes_them_at_its_start(self):
+        done = self.harness('detect_source; remove_leftover_oneshots; echo "went on"')
+        self.assertIn("went on", done.stdout, done.stderr)
+        self.assertEqual(self.snaps(), self.KEPT)
+        with open(SCRIPT) as handle:
+            text = handle.read()
+        primary = text[text.index("cmd_primary() {"):]
+        self.assertLess(primary.index("remove_leftover_oneshots"), primary.index('zfs snapshot -r'))
+
+
 # Drives as files: /dev/NAME is fx/dev.NAME for dd (both ways) and
 # device_head; the scrub finds nothing.
 DEVICE_FILES = ('scrub_pool() { :; }; '

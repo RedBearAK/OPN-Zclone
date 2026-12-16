@@ -3054,6 +3054,7 @@ cmd_primary() {
 	assert_source_ok
 	warn_if_no_hook
 	[ "${POOL}" != "${STOCK_POOL}" ] || die "already booted from ${STOCK_POOL}; 'create-primary' is for use while booted from a clone"
+	remove_leftover_oneshots
 
 	if [ $# -eq 1 ]; then d="$1"; else choose_register_disk; d="${PICK}"; fi
 	need_disk "$d"; d="$ND"
@@ -3507,6 +3508,7 @@ cmd_bundle() {
 	fi
 	assert_source_ok
 	warn_if_no_hook
+	remove_leftover_oneshots
 	resolve_store "$store" create
 	if [ -z "$keep" ]; then
 		keep="$(policy_get keep)"
@@ -5026,6 +5028,10 @@ cmd_status() {
 	done
 	[ "$found" -eq 1 ] || msg "  (none)"
 	msg ""
+	msg "Snapshots left on ${POOL} by a create-bundle or create-primary that did not end (the next of either removes them):"
+	st_left="$(leftover_oneshots)" || st_left=""
+	if [ -n "$st_left" ]; then printf '%s\n' "$st_left" | sed 's/^/  /'; else msg "  (none)"; fi
+	msg ""
 	msg "Clone snapshots on ${POOL}:"
 	st_snaps="$(zfs list -H -o name,used,creation -t snapshot -d 1 "${POOL}" | grep "@${LABEL_PREFIX}")" || st_snaps=""
 	if [ -n "$st_snaps" ]; then printf '%s\n' "$st_snaps" | sed 's/^/  /'; else msg "  (none)"; fi
@@ -5210,6 +5216,48 @@ other_runs() {
 # pool imported by a run (the sign every clone command already goes by,
 # imported_clone_pools; one imported at boot is left out, it is no run),
 # or another opn-zclone process (create-bundle imports no pool).
+# Snapshots of create-bundle and create-primary that a power cut or a
+# kill left on the source pool: bundle- or primary- followed by the 14
+# digits the script writes, and nothing else. Full names, one per line.
+leftover_oneshots() {
+	zfs list -H -o name -t snapshot -d 1 "${POOL}" 2>/dev/null | awk -v p="${POOL}@" '
+		index($0, p) == 1 && substr($0, length(p) + 1) ~ /^(bundle|primary)-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]$/'
+}
+
+# At the start of create-bundle and create-primary: remove those
+# leftovers, each with a line in the log, but only when no other run is
+# active (the snapshot could be its own) and never one with a hold. With
+# another run active, or when that cannot be seen, they are left alone and
+# the command goes on.
+remove_leftover_oneshots() {
+	lo_list="$(leftover_oneshots)"
+	[ -n "$lo_list" ] || return 0
+	if ! ps -ax >/dev/null 2>&1; then
+		msg "NOTE: snapshots left by an earlier run were left alone, as other runs cannot be seen (ps): $(printf '%s\n' "$lo_list" | tr '\n' ' ')"
+		return 0
+	fi
+	if [ -n "$(other_runs)" ]; then
+		msg "NOTE: another opn-zclone run is active, so these snapshots of an earlier run were left alone: $(printf '%s\n' "$lo_list" | tr '\n' ' ')"
+		return 0
+	fi
+	for lo_s in $lo_list; do
+		if ! lo_holds="$(zfs holds -r -H "$lo_s" 2>/dev/null)"; then
+			msg "NOTE: the holds of '${lo_s}' could not be read, so it was left alone"
+			continue
+		fi
+		if [ -n "$lo_holds" ]; then
+			msg "NOTE: '${lo_s}' has a hold (zfs holds -r), so it was left alone"
+			continue
+		fi
+		if zfs destroy -r "$lo_s" 2>/dev/null; then
+			log "removed '${lo_s}', a snapshot left by an earlier run that did not end (a power cut or a kill)"
+		else
+			warn "could not remove '${lo_s}', a snapshot left by an earlier run; remove it with: zfs destroy -r ${lo_s}"
+		fi
+	done
+	return 0
+}
+
 refuse_if_running() {
 	rr_pools=""
 	for rr_p in $(imported_clone_pools); do
