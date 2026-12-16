@@ -290,7 +290,7 @@ on_exit() {
 		log "FAILED (exit ${rc}) during: ${STEP}"
 		ox_failed=1
 	fi
-	rm -f "${STATE_DIR}"/.*-ok.$$ "${STATE_DIR}/.registry-new.$$" "${STATE_DIR}/.previous-new.$$" "${STATE_DIR}/.state-new.$$" "${STATE_DIR}/.facts-new.$$" "${STATE_DIR}/.compat.$$" 2>/dev/null || true
+	rm -f "${STATE_DIR}"/.*-ok.$$ "${STATE_DIR}/.bundle-sum.$$" "${STATE_DIR}/.registry-new.$$" "${STATE_DIR}/.previous-new.$$" "${STATE_DIR}/.state-new.$$" "${STATE_DIR}/.facts-new.$$" "${STATE_DIR}/.compat.$$" 2>/dev/null || true
 	# verify_copy: its work folder, and a scrub it started (an export
 	# would only pause it, and the next import would carry it on).
 	# The source snapshot mounted under it is unmounted first; while it
@@ -3527,29 +3527,45 @@ cmd_bundle() {
 	# Each stage records its success in a flag file (a pipeline's status is
 	# its last command's only); a stage without its flag ends the run here,
 	# before the manifest and before any pruning, and on_exit removes the
-	# unfinished bundle.
+	# unfinished bundle. The stream's checksum is made from the bytes on
+	# their way to the store (tee), the encrypted form when it is
+	# encrypted, so SHA256 says what was sent there, not what a read back
+	# of the store's cache returns.
 	sendok="${STATE_DIR}/.bundle-send-ok.$$"
 	ageok="${STATE_DIR}/.bundle-age-ok.$$"
-	rm -f "$sendok" "$ageok"
+	copyok="${STATE_DIR}/.bundle-copy-ok.$$"
+	sumok="${STATE_DIR}/.bundle-sum-ok.$$"
+	sumf="${STATE_DIR}/.bundle-sum.$$"
+	rm -f "$sendok" "$ageok" "$copyok" "$sumok" "$sumf"
 	case "$enc" in
 		none)
 			sf="stream.zfs"
 			msg "Writing ${sf}"
-			{ if zfs send -v -P -R -c "${POOL}@${snap}" 2>&3 > "$b/$sf"; then : > "$sendok"; fi; } 3>&1 | send_progress "$est"
+			{ { if zfs send -v -P -R -c "${POOL}@${snap}" 2>&3; then : > "$sendok"; fi; } \
+				| { if tee "$b/$sf"; then : > "$copyok"; fi; } \
+				| { if sha256 -q > "$sumf"; then : > "$sumok"; fi; }; } 3>&1 | send_progress "$est"
 			: > "$ageok" ;;
 		age-passphrase)
 			sf="stream.zfs.age"
 			msg "Writing ${sf}; age will ask for a passphrase (twice). Keep it: there is no recovery without it."
-			{ if zfs send -R -c "${POOL}@${snap}"; then : > "$sendok"; fi; } | { if age -p -o "$b/$sf"; then : > "$ageok"; fi; } ;;
+			{ if zfs send -R -c "${POOL}@${snap}"; then : > "$sendok"; fi; } | { if age -p; then : > "$ageok"; fi; } \
+				| { if tee "$b/$sf"; then : > "$copyok"; fi; } | { if sha256 -q > "$sumf"; then : > "$sumok"; fi; } ;;
 		age-recipient)
 			sf="stream.zfs.age"
 			msg "Writing ${sf} encrypted to recipient ${recipient}"
-			{ if zfs send -R -c "${POOL}@${snap}"; then : > "$sendok"; fi; } | { if age -r "$recipient" -o "$b/$sf"; then : > "$ageok"; fi; } ;;
+			{ if zfs send -R -c "${POOL}@${snap}"; then : > "$sendok"; fi; } | { if age -r "$recipient"; then : > "$ageok"; fi; } \
+				| { if tee "$b/$sf"; then : > "$copyok"; fi; } | { if sha256 -q > "$sumf"; then : > "$sumok"; fi; } ;;
 	esac
 	sok=0; aok=0
 	[ -e "$sendok" ] && sok=1
 	[ -e "$ageok" ] && aok=1
-	rm -f "$sendok" "$ageok"
+	stream_sum=""
+	[ -e "$sumok" ] && stream_sum="$(cat "$sumf")"
+	[ -e "$copyok" ] || stream_sum=""
+	rm -f "$sendok" "$ageok" "$copyok" "$sumok" "$sumf"
+	# Writing to the store, or the checksum, failed: named before the
+	# stages ahead of them, which a stop there also breaks.
+	[ -n "$stream_sum" ] || die "writing ${b}/${sf} or its checksum failed (see the message above; a full store?); the bundle is removed"
 	# Both missing: an age that quits breaks the send's pipe, so the send
 	# fails too, and which stopped first is not known from the status.
 	[ "$sok" -eq 1 ] || [ "$aok" -eq 1 ] || die "zfs send of ${POOL}@${snap} and age both stopped; either can have ended the other, so see their messages above for the cause. The bundle in ${b} is removed"
@@ -3561,9 +3577,9 @@ cmd_bundle() {
 
 	step "copy ESP and boot code"
 	msg "Copying EFI system partition ($(human_bytes $((ESP_SECTORS * srcsec)))) and boot code"
-	dd if="/dev/${SRC_DISK}p${ESP_INDEX}" of="$b/esp.img" bs=1m status=none
-	cp /boot/pmbr "$b/pmbr"
-	cp /boot/gptzfsboot "$b/gptzfsboot"
+	esp_sum="$(read_sha256 "/dev/${SRC_DISK}p${ESP_INDEX}" "$b/esp.img")" || die "could not copy the EFI system partition '/dev/${SRC_DISK}p${ESP_INDEX}' to the bundle"
+	pmbr_sum="$(read_sha256 /boot/pmbr "$b/pmbr")" || die "could not copy '/boot/pmbr' to the bundle"
+	boot_sum="$(read_sha256 /boot/gptzfsboot "$b/gptzfsboot")" || die "could not copy '/boot/gptzfsboot' to the bundle"
 
 	step "write manifest"
 	alloc="$(zpool list -Hp -o allocated "${POOL}")"
@@ -3617,14 +3633,25 @@ cmd_bundle() {
 	write_bundle_readme "$b" "$sf" "$enc" "$minb" "$recb"
 
 	step "checksums"
-	msg "Checksumming (SHA256 of the $(human_bytes "$streambytes") stream takes a while)"
+	msg "Writing the checksums (the stream's was made while it was written)"
 	: > "$b/SHA256.tmp"
+	# The stream, the ESP and the boot code by the checksums made while
+	# they were written; the small files written here by reading them.
 	for f in manifest "$sf" esp.img pmbr gptzfsboot features.txt opn-zclone README.txt; do
-		printf '%s  %s\n' "$(sha256 -q "$b/$f")" "$f" >> "$b/SHA256.tmp"
+		case "$f" in
+			"$sf") cs_sum="$stream_sum" ;;
+			esp.img) cs_sum="$esp_sum" ;;
+			pmbr) cs_sum="$pmbr_sum" ;;
+			gptzfsboot) cs_sum="$boot_sum" ;;
+			*) cs_sum="$(sha256 -q "$b/$f")" ;;
+		esac
+		printf '%s  %s\n' "$cs_sum" "$f" >> "$b/SHA256.tmp"
 		msg "  ok  ${f}"
 	done
 	mv "$b/SHA256.tmp" "$b/SHA256"
 	umask "${bundle_umask}"
+	# On the store's drive before anything older is pruned.
+	sync
 
 	step "remove one-shot snapshot"
 	msg "Removing one-shot snapshot @${snap}"

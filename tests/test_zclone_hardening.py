@@ -468,6 +468,77 @@ class DeviceReads(ZcloneCase):
             self.assertNotRegex(handle.read(), r'sha256 -q "/dev/')
 
 
+class BundleChecksums(StoreCase):
+    """create-bundle: the checksums are of the bytes on their way to the store, and no stage fails unnoticed."""
+
+    def tee_stand_in(self, body):
+        path = os.path.join(self.bin, "tee")
+        os.remove(path)
+        write(path, "#!/bin/sh\n" + body + "\n")
+        os.chmod(path, 0o755)
+
+    def listed(self, folder):
+        with open(os.path.join(folder, "SHA256")) as handle:
+            return dict(reversed(line.split()) for line in handle if line.strip())
+
+    def test_a_store_that_keeps_other_bytes_is_caught_by_the_checksum(self):
+        # The store keeps a changed copy of what it was sent (one block of
+        # the stream altered); what was sent is passed on unchanged.
+        self.tee_stand_in('cat > "$FX/tee.in"; cat "$FX/tee.in"\n'
+                          'case "$1" in */stream.zfs*) sed "s/block 1733 of/block 1733 OF/" "$FX/tee.in" > "$1" ;; '
+                          '*) cat "$FX/tee.in" > "$1" ;; esac')
+        for args in ([], ["--recipient", "age1storekeeps9"]):
+            before = set(os.listdir(self.bundles))
+            done = self.run_zclone("create-bundle", self.store, *args)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            new = sorted(set(os.listdir(self.bundles)) - before)
+            folder = os.path.join(self.bundles, new[0])
+            stream = "stream.zfs" + (".age" if args else "")
+            with open(os.path.join(folder, stream), "rb") as handle:
+                kept = handle.read()
+            self.assertIn(b"block 1733 OF", kept)
+            self.assertNotEqual(self.listed(folder)[stream], hashlib.sha256(kept).hexdigest(), args)
+            self.assertEqual(self.listed(folder)[stream],
+                             hashlib.sha256(kept.replace(b"block 1733 OF", b"block 1733 of")).hexdigest(), args)
+            check = self.harness('set -e; verify_bundle "{}"'.format(folder))
+            self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+            self.assertIn("checksum mismatch: " + stream, check.stderr)
+            os.makedirs(os.path.join(self.tmp, "moved"), exist_ok=True)
+            os.rename(folder, os.path.join(self.tmp, "moved", new[0] + stream))
+
+    def test_a_failed_write_to_the_store_ends_the_run_and_removes_the_bundle(self):
+        self.tee_stand_in('case "$1" in */stream.zfs*) head -c 5000 > "$1"; cat > /dev/null; '
+                          'echo "tee: $1: No space left on device" >&2; exit 1 ;; esac; exec ' + shutil.which("tee") + ' "$@"')
+        for args in (["--keep", "1"], ["--recipient", "age1fullstore4", "--keep", "2"]):
+            done = self.run_zclone("create-bundle", self.store, *args)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("or its checksum failed", done.stderr)
+            self.assertEqual(sorted(os.listdir(self.bundles)), self.before)
+            self.assertNotIn("Pruning", done.stdout)
+            self.assertEqual([f for f in os.listdir(self.state) if f.startswith(".")], [])
+            with open(os.path.join(self.fx, "snaps")) as handle:
+                self.assertEqual(handle.read().strip(), "")
+
+    def test_a_failed_checksum_ends_the_run(self):
+        sha = os.path.join(self.bin, "sha256")
+        with open(sha) as handle:
+            body = handle.read()
+        write(sha, body.replace('if [ $# -eq 0 ]; then', 'if [ $# -eq 0 ]; then cat > /dev/null; echo "sha256: read error" >&2; exit 1; fi\nif false; then', 1))
+        done = self.run_zclone("create-bundle", self.store, "--keep", "3")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(sorted(os.listdir(self.bundles)), self.before)
+
+    def test_the_boot_files_are_listed_with_the_checksums_of_their_copies(self):
+        done = self.run_zclone("create-bundle", self.store, "--keep", "all")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        folder = os.path.join(self.bundles, sorted(set(os.listdir(self.bundles)) - set(self.before))[0])
+        for name in ("pmbr", "gptzfsboot", "esp.img"):
+            with open(os.path.join(folder, name), "rb") as handle:
+                self.assertEqual(self.listed(folder)[name], hashlib.sha256(handle.read()).hexdigest(), name)
+        with open(os.path.join(folder, "pmbr")) as handle:
+            self.assertEqual(handle.read(), "protective MBR stand-in\n")
+
+
 def subprocess_label(case, label):
     done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,
                            label], capture_output=True, text=True, env=case.env(), timeout=60)

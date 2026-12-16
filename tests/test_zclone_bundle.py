@@ -128,12 +128,13 @@ if [ "$decrypt" -eq 1 ]; then
   [ "$mode" = late ] && { echo "age: error: stream ends unexpectedly" >&2; exit 1; }
   exit 0
 fi
+out="${out:-/dev/stdout}"; tmp="$FX/age.in.$$"
 case "$mode" in
   early) head -c 900 > "$out"; echo "age: error: failed to read the recipient" >&2; exit 1 ;;
 esac
-cat > "$out.in"
-if [ "$mode" = fail ]; then head -c 900 "$out.in" > "$out"; rm -f "$out.in"; echo "age: error: write failed" >&2; exit 1; fi
-{ echo "age-encryption.org/v1"; cat "$out.in"; } > "$out"; rm -f "$out.in"''',
+cat > "$tmp"
+if [ "$mode" = fail ]; then head -c 900 "$tmp" > "$out"; rm -f "$tmp"; echo "age: error: write failed" >&2; exit 1; fi
+{ echo "age-encryption.org/v1"; cat "$tmp"; } > "$out"; rm -f "$tmp"''',
     "diskinfo": r'''case "$1" in
   -v) printf '%s\n\t%s\t# Disk descr.\n' "$2" stand-in ;;
   -s) echo "ident-$2" ;;
@@ -147,7 +148,7 @@ esac
 exit 0''',
     "camcontrol": "exit 1",
     "dd": r'''of=""; for a; do case "$a" in of=*) of="${a#of=}" ;; if=*) in="${a#if=}" ;; esac; done
-case "$of" in "") printf 'EFI image of %s\n' "$in" ;; /dev/*) ;; *) printf 'EFI image %s\n' "$*" > "$of" ;; esac''',
+case "$of" in "") case "$in" in /boot/*) cat "$FX$in" ;; *) printf 'EFI image of %s\n' "$in" ;; esac ;; /dev/*) ;; *) printf 'EFI image %s\n' "$*" > "$of" ;; esac''',
     "sha256": r'''[ "$1" = -q ] && shift
 if [ $# -eq 0 ]; then sha256sum | cut -d' ' -f1; exit 0; fi
 sha256sum "$1" | cut -d' ' -f1''',
