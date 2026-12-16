@@ -252,7 +252,9 @@ A rebuild erases the clone and makes a full copy, and the drive can't be started
 Anyone who gets hold of it, unless it is an encrypted bundle.
 
 > [!WARNING]
-> A clone, or a bundle that isn't encrypted, contains all the same secrets as the firewall it was made from: the configuration, passwords and password hashes, VPN keys and certificates. Keep it where you would keep a key to your house, and erase the drive before you give it away or throw it out.
+> A clone, or a bundle that isn't encrypted, contains all the same secrets as the firewall it was made from: the configuration, passwords and password hashes, VPN keys and certificates. Keep it where you would keep a key to your house.
+>
+> Before you give the drive away or throw it out, overwrite or destroy it. `wipe-store` and `unregister-clone --wipe` only make a drive ready for reuse: the data can still be recovered afterwards.
 
 `opn-zclone` can't encrypt a clone.
 
