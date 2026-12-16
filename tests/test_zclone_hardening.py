@@ -262,6 +262,38 @@ case "$1" in''', 1))
         self.assertIn("gave up after 3 tries", done.stdout)
 
 
+class BundleOwner(StoreCase):
+    """The hostname rule of bundle_is_mine holds only for manifests without a group key."""
+
+    def add(self, name, epoch, lines):
+        folder = os.path.join(self.bundles, name)
+        os.makedirs(folder)
+        write(os.path.join(folder, "manifest"), "zclone_bundle=1\nbundle_format=1\ncreated_epoch={}\n{}"
+              "stream_file=stream.zfs\nstream_bytes=10\nmin_restore_bytes=1\nstream_encryption=none\n".format(
+                  epoch, lines))
+        write(os.path.join(folder, "SHA256"), "")
+
+    def test_another_system_of_the_same_name_is_not_mine(self):
+        # Same hostname, another group (a second firewall also called fw), the
+        # hostname form of a group written as a key by a system without a host
+        # UUID, and that form for another name.
+        self.add("fw-20260801T000000Z", 1754006400, "hostname=fw\ngroup={}\n".format(OTHER_UUID))
+        self.add("fw-20260702T101010Z", 1751451010, "hostname=fw\ngroup=host:fw\n")
+        self.add("fw-20260703T000000Z", 1751500800, "hostname=fw\ngroup=host:elsewhere\n")
+        # A bundle from before group keys, of this hostname, is mine; one of another hostname is not.
+        self.add("fw-20260601T000000Z", 1748736000, "hostname=fw\n")
+        self.add("edge-20260501T000000Z", 1746057600, "hostname=edge\n")
+        done = self.harness('STOREDIR="{}"; my_bundles'.format(self.bundles))
+        mine = [os.path.basename(line) for line in done.stdout.split()]
+        self.assertEqual(mine, ["fw-20261119T224107Z", "fw-20261102T031500Z", "fw-20261009T120000Z",
+                                "fw-20260601T000000Z"], done.stderr)
+        pruned = self.run_zclone("prune-bundles", self.store, "1")
+        self.assertEqual(pruned.returncode, 0, pruned.stdout + pruned.stderr)
+        for kept in ("fw-20260801T000000Z", "fw-20260702T101010Z", "fw-20260703T000000Z", "edge-20260501T000000Z", "other-20261001T000000Z"):
+            self.assertIn(kept, os.listdir(self.bundles))
+        self.assertNotIn("fw-20260601T000000Z", os.listdir(self.bundles))
+
+
 def subprocess_label(case, label):
     done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,
                            label], capture_output=True, text=True, env=case.env(), timeout=60)

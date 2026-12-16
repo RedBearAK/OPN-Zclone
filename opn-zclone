@@ -3331,12 +3331,13 @@ bundle_group() {
 }
 
 # Is this bundle the running system's? Group match, or a pre-20261021.4
-# bundle with this hostname (its manifest is checksummed, so it is never
-# rewritten; such bundles age out through pruning).
+# bundle (no group key) with this hostname (its manifest is checksummed,
+# so it is never rewritten; such bundles age out through pruning). A
+# bundle with a group key is never matched by its hostname: another
+# system of the same name is not this one.
 bundle_is_mine() {
-	g="$(bundle_group "$1")"
-	[ "$g" = "$(host_group)" ] && return 0
-	[ "$g" = "host:$(hostname)" ] && return 0
+	[ "$(bundle_group "$1")" = "$(host_group)" ] && return 0
+	[ -z "$(manifest_get "$1" group)" ] && [ "$(manifest_get "$1" hostname)" = "$(hostname)" ] && return 0
 	return 1
 }
 
