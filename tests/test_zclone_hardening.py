@@ -1025,7 +1025,7 @@ class WipeTotal(ZcloneCase):
         done = self.harness('disk_geometry() { echo 512 12582912; }; zero_write() { ZW_DONE=$3; ZW_ERR=""; }; WIPE_USED=""; '
                             'wipe_plan() { cat > /dev/null; echo "rest 0 $(($1 - 3))"; echo "rest 10 1"; }; wipe_write da1')
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("da1 is only partly wiped: writing stopped after 10.0 MiB of 12.0 MiB (83%), in the rest of the drive, "
+        self.assertIn("da1 is only partly wiped: writing stopped after 10.0 MiB of 12.0 MiB (83%), in the count of what was written, "
                       "with: the parts written do not add up to the whole drive. Data may remain", done.stderr)
 
 
