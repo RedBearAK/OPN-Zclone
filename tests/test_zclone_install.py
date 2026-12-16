@@ -267,14 +267,14 @@ class Install(InstallCase):
 
 
 class Update(InstallCase):
-    NEWER = "20261215.10"
+    NEWER = "20991231.10"
 
     def setUp(self):
         super().setUp()
         self.be_opnsense()
         self.first_install()
         self.new_text = self.variant(self.NEWER, entries=((self.NEWER, "a change worth reading"),
-                                                          ("20261215.9", "an earlier change")))
+                                                          ("20991231.9", "an earlier change")))
 
     def update(self, *args, answers="yes\n"):
         return self.run_file(self.installed, "update", *args, answers=answers)
@@ -294,8 +294,8 @@ class Update(InstallCase):
         self.assertIn("Fetching 'https://github.com/RedBearAK/OPN-Zclone/releases/latest/download/opn-zclone' (fetch gives up after 30 s", out)
         self.assertIn("Checksum matches", out)
         self.assertIn("Installed: {}\nNew:       {}".format(self.version, self.NEWER), out)
-        self.assertIn("20261215.10  a change worth reading", out)
-        self.assertIn("20261215.9  an earlier change", out)
+        self.assertIn("20991231.10  a change worth reading", out)
+        self.assertIn("20991231.9  an earlier change", out)
         self.assertNotIn("  {}  the script installs".format(self.version), out)
         self.assertIn("Running the new version's install:", out)
         self.assertNotIn("rehash", out)
@@ -446,10 +446,10 @@ class Check(InstallCase):
         self.first_install()
 
     def test_an_update_exists(self):
-        self.publish(self.variant("20261216"))
+        self.publish(self.variant("20991231"))
         done = self.run_file(self.installed, "update", "--check")
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-        self.assertIn("Installed:      {}\nNewest release: 20261216\nAn update is available".format(self.version), done.stdout)
+        self.assertIn("Installed:      {}\nNewest release: 20991231\nAn update is available".format(self.version), done.stdout)
         self.assertEqual(self.read(os.path.join(self.fx, "fetch.log")).count("\n"), 1)
         self.assertEqual(self.read(self.installed), self.text)
         self.assertEqual(os.listdir(self.tmpdir), [])

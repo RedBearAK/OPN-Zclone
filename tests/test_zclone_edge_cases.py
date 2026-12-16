@@ -220,16 +220,16 @@ class UpdateLogLine(InstallCase):
             return [line for line in handle if " update: " in line]
 
     def test_kept_is_logged_when_the_new_version_is_in_place(self):
-        self.publish(self.variant("20261215.30", entries=(("20261215.30", "a change"),)))
+        self.publish(self.variant("20991231.30", entries=(("20991231.30", "a change"),)))
         done = self.run_file(self.installed, "update", answers="yes\n")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(len(self.log()), 1)
-        self.assertIn("update: {} -> 20261215.30; {} kept as '".format(self.version, self.version), self.log()[0])
+        self.assertIn("update: {} -> 20991231.30; {} kept as '".format(self.version, self.version), self.log()[0])
 
     def test_nothing_kept_is_not_logged_as_kept(self):
         # A new version whose install ends well without putting itself in place.
-        stand_in = ('#!/bin/sh\n#\n# opn-zclone - a stand-in whose install changes nothing\nVERSION="20261215.31"\n'
-                    '# --- changelog ---\n#   20261215.31  a stand-in\n# --- end changelog ---\nexit 0\n\n# End of File #\n')
+        stand_in = ('#!/bin/sh\n#\n# opn-zclone - a stand-in whose install changes nothing\nVERSION="20991231.31"\n'
+                    '# --- changelog ---\n#   20991231.31  a stand-in\n# --- end changelog ---\nexit 0\n\n# End of File #\n')
         self.publish(stand_in)
         done = self.run_file(self.installed, "update", answers="yes\n")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
