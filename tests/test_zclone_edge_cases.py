@@ -31,8 +31,8 @@ def script_text():
         return handle.read()
 
 
-class MountsThatCannotBeTraced(ZcloneCase):
-    """A mounted device that cannot be traced to a disk: it stops what erases, not what only reads or refreshes."""
+class InUseByTheDrivesOwnCount(ZcloneCase):
+    """Whether a drive is in use is the kernel's count of opens (geom Mode); mounts and the like only word why."""
 
     def setUp(self):
         super().setUp()
@@ -40,47 +40,54 @@ class MountsThatCannotBeTraced(ZcloneCase):
         write(os.path.join(self.fx, "mounts"), "zroot/ROOT/default on / (zfs, local, noatime, nfsv4acls)\n"
                                                "/dev/ufsid/0123456789abcdef on /media/card (ufs, local)\n")
 
-    def test_it_counts_only_for_the_commands_that_erase(self):
-        done = self.harness("disk_has_mounts da4 && echo strict-mounted; disk_has_mounts da4 traced && echo traced-mounted; :")
-        self.assertEqual(done.stdout, "strict-mounted\n")
-        done = self.harness("assert_not_in_use da4 traced && echo usable")
+    def mode(self, disk, mode):
+        write(os.path.join(self.fx, "mode." + disk), mode)
+
+    def test_a_mount_that_cannot_be_traced_stops_only_the_drive_it_is_on(self):
+        done = self.harness("assert_not_in_use da4 && echo usable")
         self.assertEqual(done.stdout, "usable\n", done.stderr)
+        self.mode("da4", "r1w0e0")
         done = self.harness("assert_not_in_use da4")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("da4 cannot be used: something mounted ('/dev/ufsid/0123456789abcdef') cannot be traced to a drive",
-                      done.stderr)
+        self.assertIn("da4 cannot be used: the system holds it open (geom Mode r1w0e0), and not by a mount, swap or pool "
+                      "this program can name (geli, gmirror, or a program reading it?); release it first", done.stderr)
 
-    def test_a_mount_that_is_traced_to_the_drive_still_counts_for_all(self):
+    def test_a_mount_traced_to_the_drive_is_named(self):
         write(os.path.join(self.fx, "mounts"), "zroot/ROOT/default on / (zfs, local, noatime, nfsv4acls)\n"
                                                "/dev/da4p1 on /media/card (msdosfs, local)\n")
-        done = self.harness("disk_has_mounts da4 traced && echo traced-mounted; :")
-        self.assertEqual(done.stdout, "traced-mounted\n")
+        done = self.harness("assert_not_in_use da4")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("da4 cannot be used: '/dev/da4p1' is mounted on '/media/card'; unmount it first", done.stderr)
 
-    def test_the_refresh_and_verify_checks_pass_it_and_the_erasing_ones_not(self):
+    def test_no_mode_or_no_answer_counts_as_in_use(self):
+        for mode in ("none", "fail"):
+            self.mode("da4", mode)
+            done = self.harness("assert_not_in_use da4")
+            self.assertEqual(done.returncode, 1, mode)
+            self.assertIn("da4 cannot be used: its state could not be read ('geom disk list da4' shows no Mode line), "
+                          "so it counts as in use", done.stderr)
+        for mode in ("r0w0e1", "r0w1e0", "R0W0E0", "r0w0e00"):
+            self.mode("da4", mode)
+            self.assertEqual(self.harness("assert_not_in_use da4").returncode, 1, mode)
+
+    def test_no_command_has_a_second_rule(self):
         text = script_text()
-        cmd_run = text[text.index("cmd_run() {"):text.index("cmd_unregister() {")]
-        refresh, rebuild = cmd_run.split('msg "$why"')
-        self.assertNotIn('assert_not_in_use "$d"\n', refresh)
-        self.assertEqual(refresh.count('assert_not_in_use "$d" traced'), 2)
-        self.assertIn('assert_not_in_use "$d"\n', rebuild)
-        cmd_verify = text[text.index("cmd_verify() {"):text.index("cmd_hook() {")]
-        self.assertIn('assert_not_in_use "$d" traced', cmd_verify)
-        for erasing in ("cmd_register() {", "cmd_primary() {", "cmd_restore() {"):
-            body = text[text.index(erasing):]
-            body = body[:body.index("\n}\n")]
-            self.assertNotIn(" traced", body, erasing)
+        for gone in ("disk_has_mounts", "mounts_text", "DHM_UNTRACED", " traced\n", "need_pool_disks\n\tRESCUE_OK"):
+            self.assertNotIn(gone, text)
+        runs = [line for line in text.splitlines() if "geom disk list" in line and not line.lstrip().startswith(("#", "printf"))]
+        self.assertEqual(len(runs), 1, runs)
 
     def test_create_store_and_clear_drive_say_the_true_reason(self):
+        self.mode("da7", "r1w1e1")
         body = ('disk_exists() { :; }; show_drive() { :; }; confirm_exact() { :; }; drive_recheck() { :; }; '
                 'POOL=zroot; SOURCE_DISKS=nda0; ')
         done = self.harness(body + "cmd_store init da7")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("da7 cannot be used: something mounted ('/dev/ufsid/0123456789abcdef') cannot be traced", done.stderr)
-        self.assertNotIn("da7 has mounted filesystems", done.stderr)
+        self.assertIn("da7 cannot be used: the system holds it open (geom Mode r1w1e1)", done.stderr)
         write(os.path.join(self.fx, "da7.labels"), "=>  40  1000  da7  GPT  (1G)\n  40  100  1  zclone-store  (1M)\n")
         done = self.harness(body + "cmd_erase clear da7")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("da7 cannot be erased: something mounted ('/dev/ufsid/0123456789abcdef') cannot be traced", done.stderr)
+        self.assertIn("da7 cannot be erased: the system holds it open (geom Mode r1w1e1)", done.stderr)
         with open(os.path.join(self.fx, "gpart.log")) as handle:
             self.assertNotIn("gpart destroy", handle.read())
 
@@ -220,16 +227,16 @@ class UpdateLogLine(InstallCase):
             return [line for line in handle if " update: " in line]
 
     def test_kept_is_logged_when_the_new_version_is_in_place(self):
-        self.publish(self.variant("20261215.30", entries=(("20261215.30", "a change"),)))
+        self.publish(self.variant("20991231.30", entries=(("20991231.30", "a change"),)))
         done = self.run_file(self.installed, "update", answers="yes\n")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(len(self.log()), 1)
-        self.assertIn("update: {} -> 20261215.30; {} kept as '".format(self.version, self.version), self.log()[0])
+        self.assertIn("update: {} -> 20991231.30; {} kept as '".format(self.version, self.version), self.log()[0])
 
     def test_nothing_kept_is_not_logged_as_kept(self):
         # A new version whose install ends well without putting itself in place.
-        stand_in = ('#!/bin/sh\n#\n# opn-zclone - a stand-in whose install changes nothing\nVERSION="20261215.31"\n'
-                    '# --- changelog ---\n#   20261215.31  a stand-in\n# --- end changelog ---\nexit 0\n\n# End of File #\n')
+        stand_in = ('#!/bin/sh\n#\n# opn-zclone - a stand-in whose install changes nothing\nVERSION="20991231.31"\n'
+                    '# --- changelog ---\n#   20991231.31  a stand-in\n# --- end changelog ---\nexit 0\n\n# End of File #\n')
         self.publish(stand_in)
         done = self.run_file(self.installed, "update", answers="yes\n")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)

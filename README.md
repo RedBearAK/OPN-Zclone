@@ -24,7 +24,7 @@ Common questions, such as which drives can stay plugged in and what to do when s
 - Keeps a set number of bundles, and can run unattended from the OPNsense cron page
 - Keeps a clone drive that was left plugged in from being mounted over the running system at startup
 - Overwrites a drive with zeros before it leaves your hands, or clears it quickly for reuse
-- Refuses drives that belong to the running system or are in use
+- Refuses drives that belong to the running system or are in use (anything the system holds open: a mount, swap, a pool, an encrypted device)
 
 It always copies the system it is running on. To copy a clone, boot from it.
 
@@ -150,7 +150,7 @@ Set up a new clone drive. This erases it, then makes the first full copy:
 opn-zclone create-clone
 ```
 
-You pick the drive from a list and give it a name. To refresh it later, plug it in and run:
+You pick the drive from a list and give it a name. If the drive still holds a system or another pool, the command shows what is on it and asks for the drive's name too before it erases it (as `create-store` and `restore-bundle` do). To refresh it later, plug it in and run:
 
 ```
 opn-zclone refresh-clone
@@ -245,7 +245,7 @@ On a running OPNsense system with `opn-zclone` installed, with the store and the
 opn-zclone restore-bundle
 ```
 
-You choose the bundle, then the drive. The checksums are verified before the drive is erased. For a bundle encrypted with a passphrase, the passphrase is asked for after that; if you mistype it, run the restore again. Each bundle also carries a copy of the script and a `README.txt` with the steps for doing it by hand.
+You choose the bundle, then the drive. The checksums are verified before the drive is erased. At the end, as with `rescue`, the whole pool is read back from the drive and its boot files are compared with the bundle. It says `MATCH`; if it says `DIFFERENT` or `FAILED`, do not rely on that drive. For a bundle encrypted with a passphrase, the passphrase is asked for after that; if you mistype it, run the restore again. Each bundle also carries a copy of the script and a `README.txt` with the steps for doing it by hand.
 
 ### When the firewall's drive has died and you only have a bundle store
 
@@ -267,7 +267,7 @@ When the drive has died:
 
 4. Choose the bundle, then the drive. The installer stick, the store and any drive in use are never offered, and the list says why each was left out.
 5. Read what it shows and type what it asks for. A drive that still holds a system takes two answers: the drive's name, then `zroot`.
-6. Wait for `MATCH`. The whole drive has then been read back, and its boot files compared with the bundle. If it says `DIFFERENT` or `FAILED`, do not rely on that drive.
+6. Wait for `MATCH`. The whole pool has then been read back, and its boot files compared with the bundle. If it says `DIFFERENT` or `FAILED`, do not rely on that drive.
 7. Type `shutdown -p now`, remove the stick and the store, and start the firewall. It comes up as a normal installation with the bundle's settings.
 
 A bundle encrypted with a passphrase asks for it twice: once as a test before anything is erased, and again for the copy. A bundle encrypted to a key needs `--identity FILE` at the end of the second line, with the key file on another stick. Mount that stick first, on a folder you make under `/tmp`; the rest of the installer system is read-only.

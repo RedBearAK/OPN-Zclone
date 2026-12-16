@@ -387,12 +387,12 @@ class Guards(WipeCase):
     def test_a_member_of_an_imported_pool(self):
         write(os.path.join(self.fx, "pools"), "zroot\ntank\n")
         self.pool("tank", "/dev/da1p1")
-        self.refused(self.erase("clear", "da1", "clear da1\n"), "da1 cannot be erased: a member of an imported pool")
+        self.refused(self.erase("clear", "da1", "clear da1\n"), "da1 cannot be erased: it is a member of the imported pool tank ('zpool export tank' releases it)")
 
     def test_a_mounted_drive(self):
         with open(os.path.join(self.fx, "mounts"), "a") as handle:
             handle.write("/dev/da1p1 on /media/card (msdosfs, local)\n")
-        self.refused(self.erase("wipe", "da1", "wipe da1\n"), "da1 cannot be erased: something on it is mounted")
+        self.refused(self.erase("wipe", "da1", "wipe da1\n"), "da1 cannot be erased: '/dev/da1p1' is mounted on '/media/card'; unmount it first")
 
     def test_a_clone_this_system_refreshes(self):
         self.clone_drive()

@@ -76,8 +76,10 @@ class PartitionNames(WipeCase):
         self.assertIn("no such drive: 'da7p1' ('opn-zclone list-drives' shows the drives)", done.stderr)
 
     def test_a_whole_drive_by_its_dev_name_is_taken(self):
+        # The stand-in zdb reads no label, so the ZFS partition counts as
+        # holding something unknown and the drive's name is asked first.
         done = self.harness(self.BODY.replace('disk_exists() { [ -f "$FX/dev/$1" ]; }; ', "") + "cmd_erase clear /dev/da1",
-                            answers="clear da1\n")
+                            answers="da1\nclear da1\n")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("==> da1 is cleared", done.stdout)
 
@@ -93,11 +95,20 @@ class ActiveSwap(WipeCase):
             self.assertNotIn("Type exactly", done.stdout)
             self.assertEqual(self.read_fx("writes.log"), "")
 
-    def test_swap_that_cannot_be_traced_stops_what_erases(self):
+    def test_swap_that_cannot_be_traced_is_judged_by_the_drive_itself(self):
+        # The kernel's count of opens says whether the swap is on da1; the
+        # name it is under does not matter.
         write(os.path.join(self.fx, "swaps"), "Device:       1024-blocks     Used:\n/dev/diskid/DISK-SN0000STANDIN3p3  524288  0\n")
+        write(os.path.join(self.fx, "mode.da1"), "r1w1e0")
         done = self.erase("clear", "da1", "clear da1\n")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("active swap ('/dev/diskid/DISK-SN0000STANDIN3p3') cannot be traced to a drive, so it may be on it; swapoff", done.stderr)
+        self.assertIn("da1 cannot be erased: the system holds it open (geom Mode r1w1e0), and not by a mount, swap or pool "
+                      "this program can name", done.stderr)
+        self.assertNotIn("Type exactly", done.stdout)
+        write(os.path.join(self.fx, "mode.da1"), "r0w0e0")
+        done = self.erase("clear", "da1", "clear da1\n")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("==> da1 is cleared", done.stdout)
 
 
 class InUseAtTheQuestion(WipeCase):
@@ -107,7 +118,8 @@ class InUseAtTheQuestion(WipeCase):
                 '> "$FX/status.tank"; }; ')
         done = self.erase("wipe", "da1", "", swap)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("da1 cannot be erased: a member of an imported pool; nothing was changed", done.stderr)
+        self.assertIn("da1 cannot be erased: it is a member of the imported pool tank ('zpool export tank' releases it); "
+                      "nothing was changed", done.stderr)
         self.assertEqual(self.read_fx("writes.log"), "")
         self.assertNotIn("destroy", self.read_fx("gpart.log"))
 

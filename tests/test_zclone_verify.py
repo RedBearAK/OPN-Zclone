@@ -125,6 +125,8 @@ sha256sum "$f" | cut -d' ' -f1''',
 for a; do case "$a" in if=*) in="${a#if=}" ;; of=*) out="${a#of=}" ;; bs=*) bs="${a#bs=}" ;; count=*) count="${a#count=}" ;; esac; done
 case "$in" in /dev/*) in="$FX$in" ;; esac
 if [ -n "${out:-}" ]; then case "$out" in /dev/*) out="$FX$out" ;; esac; cat "$in" > "$out"; exit 0; fi
+[ -f "$in" ] || { echo "dd: $in: No such file or directory" >&2; exit 1; }
+[ -n "${count:-}" ] || exec cat "$in"
 head -c $((bs * count)) "$in"''',
     "diskinfo": r'''case "$1" in
   -v) printf '%s\n\t%s\t# Disk descr.\n' "$2" stand-in ;;

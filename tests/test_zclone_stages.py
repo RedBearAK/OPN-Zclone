@@ -10,6 +10,8 @@ Run: python3 -m unittest discover -s tests
 """
 
 import os
+import pty
+import select
 import signal
 import subprocess
 import sys
@@ -22,6 +24,11 @@ from test_zclone_bundle import HOST_UUID, VERIFY_STAND_IN, ZcloneCase, write
 PLAIN_FSTAB = "/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2\t2\n/dev/gpt/swap0\tnone\tswap\tsw\t0\t0\n"
 ELI_FSTAB = ("# Device\tMountpoint\tFStype\tOptions\tDump\tPass#\n"
              "/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2\t2\n/dev/gpt/swap0.eli\tnone\tswap\tsw\t0\t0\n")
+
+# For the tests of what a restore receives: the check after it (scrub, EFI
+# partition and boot code read from the drive) only exports the pool and
+# finds nothing; it is tested in test_zclone_hardening.py and the rescue tests.
+CHECK_STAND_IN = 'check_restored() { export_clone "$2"; RC_DIFFER=""; VF_PROBLEM=""; }; '
 
 
 class StageCase(ZcloneCase):
@@ -171,6 +178,40 @@ class Interrupted(BundleStore):
     def test_hangup_on_a_plain_bundle(self):
         self.check_cleaned(*self.interrupt(signal.SIGHUP), 129, "HUP")
 
+    def test_hangup_with_the_terminal_gone_still_cleans_up(self):
+        """An ssh session that drops: the terminal is closed before the hangup, so every message fails to write."""
+        self.mode("send", "slow")
+        started = os.path.join(self.fx, "send_started")
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(["dash", self.script, "create-bundle", self.store, "--keep", "3"],
+                                stdin=slave, stdout=slave, stderr=slave, env=self.env(), start_new_session=True)
+        os.close(slave)
+        try:
+            deadline = time.monotonic() + 20
+            while not os.path.exists(started) and proc.poll() is None and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    try:
+                        os.read(master, 65536)
+                    except OSError:
+                        pass
+            self.assertTrue(os.path.exists(started), "the send never started")
+            os.close(master)
+            os.killpg(proc.pid, signal.SIGHUP)
+            proc.wait(timeout=30)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        self.assertEqual(proc.returncode, 129)
+        self.assertEqual(sorted(os.listdir(self.bundles)), self.before, "the unfinished bundle was left")
+        self.assertEqual(self.snapshots(), [], "the one-shot snapshot was left")
+        self.assertEqual(self.flag_files(), [])
+        with open(os.path.join(self.state, "zclone.log")) as handle:
+            log = handle.read()
+        self.assertIn("INTERRUPTED (HUP, exit 129)", log)
+        self.assertIn("removed incomplete bundle", log)
+        self.assertIn("removed one-shot snapshot", log)
+
 
 class RestoreWithAge(BundleStore):
     """A bundle written with --recipient and restored with --identity, up to the end."""
@@ -188,7 +229,7 @@ class RestoreWithAge(BundleStore):
         os.remove(os.path.join(self.fx, "send_broken")) if os.path.exists(os.path.join(self.fx, "send_broken")) else None
 
     def restore(self):
-        body = ('disk_exists() {{ true; }}; detect_source; '
+        body = CHECK_STAND_IN + ('disk_exists() {{ true; }}; detect_source; '
                 'cmd_restore "$FX/../store/zclone-bundles/{}" da9 --identity "$FX/key.txt"; echo restored').format(
                     os.path.basename(self.bundle))
         return self.harness(body, answers="B\nzclone-B\n")
@@ -251,7 +292,7 @@ class OlderBundle(BundleStore):
         self.assertIn("  opn-zclone\n", listed)
         write(os.path.join(folder, "SHA256"), listed.replace("  opn-zclone\n", "  zclone\n"))
         self.received_fstab(PLAIN_FSTAB)
-        done = self.harness('disk_exists() {{ true; }}; detect_source; cmd_restore "$FX/../store/zclone-bundles/{}" da9'
+        done = self.harness(CHECK_STAND_IN + 'disk_exists() {{ true; }}; detect_source; cmd_restore "$FX/../store/zclone-bundles/{}" da9'
                             .format(name), answers="C\nzclone-C\n")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("  ok  zclone\n", done.stdout)

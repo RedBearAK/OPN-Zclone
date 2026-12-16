@@ -84,7 +84,14 @@ COPIED = ('restore_write() { echo "WRITTEN $1 $2 $3 $4 $5 $6"; UUID=uuid-new; GU
           'echo zroot >> "$FX/pools"; }; scrub_pool() { echo "SCRUBBED $1 $2"; VF_PROBLEM="${SCRUB_PROBLEM:-}"; }; '
           'sha256() { [ "$1" = -q ] && shift; case "${1:-}" in /dev/*) f="$FX/dev.${1#/dev/}"; [ -f "$f" ] || return 1; set -- "$f" ;; esac; '
           'if [ $# -eq 0 ]; then sha256sum | cut -d" " -f1; else sha256sum "$1" | cut -d" " -f1; fi; }; '
-          'device_head() { head -c "$2" "$FX/dev.${1#/dev/}"; }; ')
+          'device_head() { head -c "$2" "$FX/dev.${1#/dev/}"; }; '
+          'dd() { for a; do case "$a" in if=*) i="${a#if=}" ;; esac; done; case "$i" in /dev/*) i="$FX/dev.${i#/dev/}" ;; esac; '
+          '[ -f "$i" ] || { echo "dd: $i: No such file or directory" >&2; return 1; }; cat "$i"; }; ')
+
+
+def file_sha256(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
 
 
 class RescueCase(RecheckCase):
@@ -134,6 +141,11 @@ class RescueCase(RecheckCase):
                            ("pmbr", "P" * 446 + "partition table area, not compared"),
                            ("gptzfsboot", "gptzfsboot stand-in of the bundle\n")):
             write(os.path.join(self.bundle, name), text)
+        # The list a bundle carries; the check after a rescue compares the
+        # drive's EFI partition with the checksum listed for esp.img.
+        write(os.path.join(self.bundle, "SHA256"), "".join(
+            "{}  {}\n".format(file_sha256(os.path.join(self.bundle, name)), name)
+            for name in ("manifest", "stream.zfs", "esp.img", "pmbr", "gptzfsboot", "features.txt")))
         write(os.path.join(self.store, "opn-zclone"), "#!/bin/sh\n# opn-zclone - stand-in\nVERSION=\"20261215.6\"\n")
         self.mountd = os.path.join(self.fx, "mountd.pid")
         self.store_before = self.listing(self.store)
@@ -199,19 +211,24 @@ class Refusals(RescueCase):
                       "Here 'opn-zclone restore-bundle --primary' makes a drive from a bundle", done.stderr)
         self.assert_nothing_changed(done)
 
-    def test_a_start_drive_that_cannot_be_told_stops_the_run(self):
+    def test_a_start_drive_that_cannot_be_told_is_still_refused_by_its_own_state(self):
+        # Which drive '/dev/ufs/OPNsense_Install' is cannot be told; da0 is
+        # open (a read-only UFS mount by label), which is enough.
+        self.disks(da0=(512, 64023257088))
         self.fx_write("glabel", "gpt/zclone-store  N/A  da1p1\n")
-        done = self.rescue('"{}"'.format(self.bundle), "1\n")
+        self.fx_write("mode.da0", "r1w0e1")
+        done = self.rescue('"{}" da0'.format(self.bundle), "1\n")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("cannot tell which drive this system was started from ('/dev/ufs/OPNsense_Install' is mounted on /)",
-                      done.stderr)
+        self.assertIn("ERROR: da0 cannot take the bundle: the system holds it open (geom Mode r1w0e1)", done.stderr)
         self.assert_nothing_changed(done)
 
-    def test_a_bundle_drive_that_cannot_be_told_stops_the_run(self):
+    def test_a_bundle_drive_that_cannot_be_told_is_still_refused_by_its_own_state(self):
         self.fx_write("dfdev", "/dev/gpt/some-other-label")
-        done = self.rescue('"{}"'.format(self.bundle), "1\n")
+        self.fx_write("glabel", "ufs/OPNsense_Install  N/A  da0s2a\n")
+        self.fx_write("mode.da1", "r1w0e1")
+        done = self.rescue('"{}" da1'.format(self.bundle), "1\n")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("cannot tell which drive holds the bundle", done.stderr)
+        self.assertIn("ERROR: da1 cannot take the bundle: the system holds it open (geom Mode r1w0e1)", done.stderr)
         self.assert_nothing_changed(done)
 
     def test_the_menu_offers_only_the_drives_that_may_take_it_and_says_why_the_others_not(self):
@@ -227,7 +244,7 @@ class Refusals(RescueCase):
                       "  da1: it holds the bundle\n"
                       "  da5: sector size differs: source=512 target=4096 (the copied EFI partition needs the same sector size)\n"
                       "  da6: target (4.0 GiB) is below the 12.0 GiB minimum\n"
-                      "  da8: something on it is mounted; unmount it first\n", done.stdout)
+                      "  da8: '/dev/da8p2' is mounted on '/media'; unmount it first\n", done.stdout)
         offered = [line.split(")")[1].split()[0] for line in done.stderr.splitlines() if line.startswith("  ") and ") " in line]
         self.assertEqual(offered, ["da7", "nda0"])
         self.assert_nothing_changed(done)
@@ -254,7 +271,7 @@ class Refusals(RescueCase):
         self.pool("tank", "/dev/da7p1")
         done = self.rescue('"{}" da7'.format(self.bundle), "1\n")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("ERROR: da7 cannot take the bundle: a member of an imported pool", done.stderr)
+        self.assertIn("ERROR: da7 cannot take the bundle: it is a member of the imported pool tank", done.stderr)
 
     def test_no_drive_at_all_says_so_and_why(self):
         self.disks(da0=(512, 8053063680), da1=(512, 64023257088))
@@ -364,10 +381,12 @@ class Swapped(RescueCase):
         self.assert_nothing_changed(done)
 
     def test_a_store_unplugged_at_the_question_stops_the_run(self):
-        swap = 'printf "ufs/OPNsense_Install  N/A  da0s2a\\n" > "$FX/glabel"'
+        # Unplugged while mounted: every read of the bundle fails from then on.
+        swap = 'printf "ufs/OPNsense_Install  N/A  da0s2a\\n" > "$FX/glabel"; manifest_get() { return 1; }'
         done = self.rescue('"{}" nda0'.format(self.bundle), "zroot\n", first_change="partition_target", swap=swap)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("cannot tell which drive holds the bundle", done.stderr)
+        self.assertIn("the bundle '{}' can no longer be read (was the store unplugged?); nothing was changed".format(self.bundle),
+                      done.stderr)
         self.assert_nothing_changed(done)
 
 
@@ -499,6 +518,11 @@ class Age(RescueCase):
         write(os.path.join(self.fx, name + "_mode"), value)
 
 
+# zpool import as FreeBSD prints it for the old pool on nda0.
+IMPORTABLE_OLD = ("   pool: zroot\n     id: {}\n  state: ONLINE\n action: The pool can be imported using its name or "
+                  "numeric identifier.\n config:\n\n\tzroot       ONLINE\n\t  nda0p4    ONLINE\n\n").format(OLD_POOL_GUID)
+
+
 class PrimaryCase(RescueCase):
     """create-primary while running from clone zclone-K on da7; nda0 is the old internal drive with zroot."""
 
@@ -511,7 +535,7 @@ class PrimaryCase(RescueCase):
         self.fx_write("da7.show", "=>  40  125045344  da7  GPT  (60G)\n  40  532480  1  efi  (260M)\n"
                       "  532520  1024  2  freebsd-boot  (512K)\n")
         self.system_on_nda0()
-        self.fx_write("importable", "   pool: zroot\n     id: {}\n  state: ONLINE\n".format(OLD_POOL_GUID))
+        self.fx_write("importable", IMPORTABLE_OLD)
 
     def primary(self, answers, swap=":"):
         body = ('disk_exists() { tr " " "\\n" < "$FX/disks" | grep -qx -- "$1"; }; detect_source; '
@@ -537,12 +561,12 @@ class MakePrimaryOntoTheOldDrive(PrimaryCase):
         self.assertNotIn("REACHED", done.stdout)
 
     def test_a_second_zroot_drive_is_refused(self):
-        self.fx_write("importable", "   pool: zroot\n     id: {}\n  state: ONLINE\n   pool: zroot\n     id: 1122334455\n"
-                      "  state: ONLINE\n".format(OLD_POOL_GUID))
+        self.fx_write("importable", IMPORTABLE_OLD + "   pool: zroot\n     id: 1122334455\n  state: ONLINE\n config:\n\n"
+                      "\tzroot       ONLINE\n\t  gpt/zfs1  ONLINE\n")
         done = self.primary("nda0\nzroot\n")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("zpool import sees a pool named zroot (id 1122334455) that is not on nda0; remove that disk first",
-                      done.stderr)
+        self.assertIn("zpool import sees a pool named zroot (id 1122334455) on 'gpt/zfs1', which cannot be traced to a "
+                      "drive, so it may not be on nda0; remove that disk first", done.stderr)
         self.assertNotIn("REACHED", done.stdout)
 
     def test_stock_labels_on_another_drive_are_refused(self):
@@ -555,17 +579,18 @@ class MakePrimaryOntoTheOldDrive(PrimaryCase):
         self.assertNotIn("REACHED", done.stdout)
 
     def test_a_second_zroot_drive_attached_at_the_question_is_refused(self):
-        swap = ('printf "   pool: zroot\\n     id: 1122334455\\n" >> "$FX/importable"')
+        swap = ('printf "   pool: zroot\\n     id: 1122334455\\n config:\\n\\n\\tzroot  ONLINE\\n\\t  da9p4  ONLINE\\n" '
+                '>> "$FX/importable"')
         done = self.primary("nda0\nzroot\n", swap=swap)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("that is not on nda0", done.stderr)
+        self.assertIn("zpool import sees a pool named zroot (id 1122334455) on 'da9p4', which cannot be traced", done.stderr)
         self.assertNotIn("REACHED", done.stdout)
 
     def test_the_running_clone_s_drive_stays_refused(self):
         body = ('disk_exists() { true; }; detect_source; cmd_primary da7')
         done = self.harness(body, answers="da7\nzroot\n")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("da7 is a member of zclone-K; refusing", done.stderr)
+        self.assertIn("da7 cannot be used: a drive of zclone-K, the running system", done.stderr)
 
 
 class StoreTop(RescueCase):
@@ -737,7 +762,7 @@ class MountedByLabel(RescueCase):
         self.fx_write("glabel", LIVE_GLABEL + "msdosfs/KEYS  N/A  da8s1\n")
         done = self.rescue('"{}" da8'.format(self.bundle), "zroot\n", first_change="partition_target")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("ERROR: da8 cannot take the bundle: something on it is mounted", done.stderr)
+        self.assertIn("ERROR: da8 cannot take the bundle: '/dev/msdosfs/KEYS' is mounted on '/media'; unmount it first", done.stderr)
         self.assert_nothing_changed(done)
 
     def test_mounts_that_are_not_drives_leave_the_drives_offered(self):
@@ -748,13 +773,16 @@ class MountedByLabel(RescueCase):
         offered = [line.split(")")[1].split()[0] for line in done.stderr.splitlines() if line.startswith("  ") and ") " in line]
         self.assertEqual(offered, ["da7", "da8", "nda0"])
 
-    def test_a_device_that_cannot_be_traced_leaves_every_drive_out_and_says_which(self):
+    def test_a_device_that_cannot_be_traced_leaves_out_only_the_drive_it_is_on(self):
+        # '/dev/iso9660/MYSTERY' is on da7, which the kernel counts as open.
         self.fx_write("mounts", LIVE_MOUNTS + "/dev/iso9660/MYSTERY on /cd (cd9660, local)\n")
-        done = self.rescue('"{}" nda0'.format(self.bundle), "zroot\n", first_change="partition_target")
+        self.fx_write("mode.da7", "r1w0e1")
+        done = self.rescue('"{}" da7'.format(self.bundle), "zroot\n", first_change="partition_target")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("ERROR: nda0 cannot take the bundle: something mounted ('/dev/iso9660/MYSTERY') cannot be traced "
-                      "to a drive, so it may be on it", done.stderr)
+        self.assertIn("ERROR: da7 cannot take the bundle: the system holds it open (geom Mode r1w0e1)", done.stderr)
         self.assert_nothing_changed(done)
+        done = self.rescue('"{}" nda0'.format(self.bundle), "zroot\n", first_change="partition_target")
+        self.assertIn("REACHED partition_target nda0", done.stdout, done.stderr)
 
     def test_the_identity_file_s_drive_is_left_out(self):
         stand_in = ('path_disk() { case "$1" in */keys/*) echo da8 ;; *) echo da1 ;; esac; }; ')

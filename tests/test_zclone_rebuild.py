@@ -109,6 +109,10 @@ case "$1" in
     imported "$last" || { echo "cannot open '$last': dataset does not exist" >&2; exit 1; }
     case "$*" in
       *"-o name,mounted"*) ;;
+      # The source's datasets with their origin: fx/origins names the
+      # clones ("DATASET<tab>ORIGIN"), as zfs promote leaves them; the rest have "-".
+      *"-o name,origin"*) awk -F'\t' -v f="$FX/origins" 'BEGIN { while ((getline l < f) > 0) { split(l, p, "\t"); o[p[1]] = p[2] } }
+                            { print $1 "\t" (($1 in o) ? o[$1] : "-") }' "$FX/datasets" ;;
       *"-o name,guid -t snapshot -r"*) under "$last" ;;
       *"-o name -t snapshot -r"*) under "$last" | cut -f1 ;;
       *"-d 1"*) awk -F'\t' -v d="$last" 'index($1, d "@") == 1 { print $1 }' "$FX/zsnaps" ;;
@@ -591,6 +595,7 @@ class Promoted(RebuildCase):
         # A replication stream sends an origin before its clones.
         order = ["zroot", "zroot/ROOT", "zroot/ROOT/newbe", "zroot/ROOT/default", "zroot/tmp", "zroot/var", "zroot/var/log"]
         write(os.path.join(self.fx, "datasets"), "\n".join(order) + "\n")
+        write(os.path.join(self.fx, "origins"), "zroot/ROOT/default\tzroot/ROOT/newbe@2026-12-08-upgrade\n")
         done = self.run_clone("yes\n")
         self.assert_incremental(done)
         self.assertIn("zclone-A/ROOT/newbe@" + self.BASE, self.names("zclone-A"))

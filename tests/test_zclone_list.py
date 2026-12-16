@@ -21,8 +21,12 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from test_zclone_bundle import GEOM  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(HERE)
@@ -32,7 +36,7 @@ SCRIPT = os.path.join(REPO, "opn-zclone")
 SH = shutil.which("dash") or "/bin/sh"
 
 BASICS = ("dash", "awk", "sed", "grep", "head", "tail", "cat", "tr", "wc", "date", "sort", "cut", "mkdir", "rm",
-          "rmdir", "mv", "cp", "chmod", "sleep", "basename", "dirname")
+          "rmdir", "mv", "cp", "chmod", "sleep", "basename", "dirname", "tee")
 
 # The script's line that puts the system's folders first in PATH.
 STD_PATH_LINE = 'STD_PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin"'
@@ -57,6 +61,7 @@ REMOVABLE_STICK = (15938355200, "Kingston DataTraveler 2.0", "removable_stick",
 INTERNAL = (512110190592, "Generic NVMe SSD", None, {})
 
 STUBS = {
+    "geom": GEOM,
     # Active swap: fx/swaps, in the form of swapctl -l, when a test makes it.
     "swapctl": '[ -f "$FX/swaps" ] && cat "$FX/swaps"; exit 0',
     "sync": "exit 0",
