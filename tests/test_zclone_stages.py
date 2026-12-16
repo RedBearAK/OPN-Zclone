@@ -25,6 +25,11 @@ PLAIN_FSTAB = "/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2\t2\n/dev/gpt/swap0\t
 ELI_FSTAB = ("# Device\tMountpoint\tFStype\tOptions\tDump\tPass#\n"
              "/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2\t2\n/dev/gpt/swap0.eli\tnone\tswap\tsw\t0\t0\n")
 
+# For the tests of what a restore receives: the check after it (scrub, EFI
+# partition and boot code read from the drive) only exports the pool and
+# finds nothing; it is tested in test_zclone_hardening.py and the rescue tests.
+CHECK_STAND_IN = 'check_restored() { export_clone "$2"; RC_DIFFER=""; VF_PROBLEM=""; }; '
+
 
 class StageCase(ZcloneCase):
     def setUp(self):
@@ -224,7 +229,7 @@ class RestoreWithAge(BundleStore):
         os.remove(os.path.join(self.fx, "send_broken")) if os.path.exists(os.path.join(self.fx, "send_broken")) else None
 
     def restore(self):
-        body = ('disk_exists() {{ true; }}; detect_source; '
+        body = CHECK_STAND_IN + ('disk_exists() {{ true; }}; detect_source; '
                 'cmd_restore "$FX/../store/zclone-bundles/{}" da9 --identity "$FX/key.txt"; echo restored').format(
                     os.path.basename(self.bundle))
         return self.harness(body, answers="B\nzclone-B\n")
@@ -287,7 +292,7 @@ class OlderBundle(BundleStore):
         self.assertIn("  opn-zclone\n", listed)
         write(os.path.join(folder, "SHA256"), listed.replace("  opn-zclone\n", "  zclone\n"))
         self.received_fstab(PLAIN_FSTAB)
-        done = self.harness('disk_exists() {{ true; }}; detect_source; cmd_restore "$FX/../store/zclone-bundles/{}" da9'
+        done = self.harness(CHECK_STAND_IN + 'disk_exists() {{ true; }}; detect_source; cmd_restore "$FX/../store/zclone-bundles/{}" da9'
                             .format(name), answers="C\nzclone-C\n")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("  ok  zclone\n", done.stdout)

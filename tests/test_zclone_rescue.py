@@ -89,6 +89,11 @@ COPIED = ('restore_write() { echo "WRITTEN $1 $2 $3 $4 $5 $6"; UUID=uuid-new; GU
           '[ -f "$i" ] || { echo "dd: $i: No such file or directory" >&2; return 1; }; cat "$i"; }; ')
 
 
+def file_sha256(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
 class RescueCase(RecheckCase):
     """The installer image on da0, the store on da1 (mounted at /mnt), nda0 blank, da7, an empty cd0."""
 
@@ -136,6 +141,11 @@ class RescueCase(RecheckCase):
                            ("pmbr", "P" * 446 + "partition table area, not compared"),
                            ("gptzfsboot", "gptzfsboot stand-in of the bundle\n")):
             write(os.path.join(self.bundle, name), text)
+        # The list a bundle carries; the check after a rescue compares the
+        # drive's EFI partition with the checksum listed for esp.img.
+        write(os.path.join(self.bundle, "SHA256"), "".join(
+            "{}  {}\n".format(file_sha256(os.path.join(self.bundle, name)), name)
+            for name in ("manifest", "stream.zfs", "esp.img", "pmbr", "gptzfsboot", "features.txt")))
         write(os.path.join(self.store, "opn-zclone"), "#!/bin/sh\n# opn-zclone - stand-in\nVERSION=\"20261215.6\"\n")
         self.mountd = os.path.join(self.fx, "mountd.pid")
         self.store_before = self.listing(self.store)

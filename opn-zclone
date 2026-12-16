@@ -591,7 +591,9 @@ Usage: opn-zclone restore-bundle [STORE|BUNDLE] [DISK] [--identity FILE]
 Turns a bundle into a bootable drive, on a running system. With a store
 (default: the store drive) you pick a bundle from a list. Its checksums
 are checked first. The drive becomes a clone under a name you give; the
-first refresh-clone on it rebuilds it from this system.
+first refresh-clone on it rebuilds it from this system. It ends as rescue
+does: the whole pool read back, and the EFI partition and boot code
+compared with the bundle's (MATCH, or DIFFERENT and exit 1).
   --identity FILE   the age key, for a bundle encrypted to a recipient
   --primary         name it like a fresh install (pool zroot, stock
                     labels), as create-primary does; only while this
@@ -4086,6 +4088,29 @@ restore_write() {
 
 # Refuses when a pool named $1 is imported already: a restore makes a new
 # pool of that name. Run before the questions and again after them.
+# The check that ends restore-bundle and rescue: the whole pool read back
+# (scrub), the pool exported, then the EFI partition, the legacy boot
+# code and the protective MBR read from the drive and compared with the
+# bundle's; the EFI partition with the checksum the bundle recorded for
+# esp.img when it was written. Sets RC_DIFFER (what differs, as
+# "EFI partition, ...", or empty) and, through scrub_pool, VF_PROBLEM and
+# VF_READ_ERRORS. Arguments: disk pool bundle
+check_restored() {
+	step "check $2 on $1"
+	VF_PROBLEM=""; VF_READ_ERRORS=0
+	scrub_pool "$2" "$1"
+	step "export $2"
+	export_clone "$2"
+	sync
+	RC_DIFFER=""
+	cr_want="$(awk '$2 == "esp.img" { print $1; exit }' "$3/SHA256")"
+	cr_have="$(read_sha256 "/dev/$1p1" 2>/dev/null)" || cr_have=""
+	[ -n "$cr_want" ] && [ "$cr_have" = "$cr_want" ] || RC_DIFFER="${RC_DIFFER}EFI partition, "
+	[ "$(device_head "/dev/$1p2" "$(wc -c < "$3/gptzfsboot")" | sha256 -q)" = "$(sha256 -q "$3/gptzfsboot")" ] || RC_DIFFER="${RC_DIFFER}legacy boot code, "
+	[ "$(device_head "/dev/$1" 446 | sha256 -q)" = "$(head -c 446 "$3/pmbr" | sha256 -q)" ] || RC_DIFFER="${RC_DIFFER}protective MBR, "
+	return 0
+}
+
 refuse_imported_pool() {
 	! zpool list -H -o name "$1" >/dev/null 2>&1 || die "a pool named $1 is already imported on this system, and the restore makes a new pool of that name; nothing was changed. 'zpool export $1' releases it"
 }
@@ -4178,11 +4203,21 @@ cmd_restore() {
 	uuid="${UUID}"; guid="${GUID}"; bfs="${BFS}"
 
 	alloc="$(zpool list -Hp -o allocated "$pool")"
-	step "export ${pool}"
-	export_clone "$pool"
-	sync
-
 	t1="$(date +%s)"
+	check_restored "$d" "$pool" "$b"
+	if [ -z "${RC_DIFFER}" ] && [ -z "${VF_PROBLEM}" ]; then
+		rb_result=OK
+		rb_proven="the whole pool read back with 0 errors; the EFI partition, legacy boot code and protective MBR are the bundle's"
+	elif [ -n "${RC_DIFFER}" ]; then
+		rb_result=DIFFERENT
+		rb_proven="not as in the bundle: ${RC_DIFFER%, }${VF_PROBLEM:+; reading the pool back: ${VF_PROBLEM%; }}"
+		rb_text="Not as in the bundle: ${RC_DIFFER%, }.${VF_PROBLEM:+ Reading the pool back: ${VF_PROBLEM%; }.}"
+	else
+		rb_result=FAILED
+		rb_proven="reading the pool back: ${VF_PROBLEM%; }"
+		rb_text="Reading the pool back: ${VF_PROBLEM%; }."
+	fi
+	t2="$(date +%s)"
 	if [ "$stock" -eq 0 ]; then
 		set -- $(disk_geometry "$d")
 		mkdir -p "${STATE_DIR}"
@@ -4197,14 +4232,25 @@ cmd_restore() {
 			printf 'finished=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
 			printf 'elapsed_seconds=%s\n' "$((t1 - t0))"
 			printf 'clone_allocated_bytes=%s\n' "$alloc"
-			printf 'result=OK\n'
+			printf 'result=%s\n' "$rb_result"
+			printf 'verified=%s\n' "$rb_proven"
 			printf 'zclone_version=%s\n' "${VERSION}"
 		} > "${STATE_DIR}/state-${lbl}"
 	fi
-	log "restore complete: drive=${d} pool=${pool} guid=${guid} elapsed=$((t1 - t0))s"
+	log "restore complete: drive=${d} pool=${pool} guid=${guid} elapsed=$((t1 - t0))s check=$((t2 - t1))s result=${rb_result}"
 	step "done"
 	msg ""
-	msg "==> ${d} restored from $(basename "$b"): pool ${pool}, bootfs ${bfs}, $(human_bytes "$alloc"), $((t1 - t0))s, exported."
+	msg "==> ${d} restored from $(basename "$b"): pool ${pool}, bootfs ${bfs}, $(human_bytes "$alloc"), copied in $(took_text $((t1 - t0))), checked in $(took_text $((t2 - t1))), exported."
+	msg ""
+	if [ "$rb_result" = OK ]; then
+		verdict_line MATCH "" "The whole pool read back with 0 errors; the EFI partition, legacy boot code and protective MBR on ${d} are the bundle's."
+	else
+		verdict_line "$rb_result" "" "${rb_text} Do not rely on this drive."
+		msg ""
+		store_release
+		die "${d} is not as in the bundle (see above); do not rely on it"
+	fi
+	msg ""
 	if [ "$stock" -eq 0 ]; then
 		if is_opnsense; then
 			msg "    DISCONNECT ${d} NOW unless you are about to boot from it; an attached clone is imported over the running system at boot."
@@ -4416,19 +4462,8 @@ cmd_rescue() {
 	alloc="$(zpool list -Hp -o allocated "$pool")"
 	t1="$(date +%s)"
 
-	# The check: the whole pool read back (scrub), then the EFI partition
-	# and the boot code read from the drive and compared with the
-	# bundle's files.
-	step "check ${pool} on ${d}"
-	VF_PROBLEM=""; VF_READ_ERRORS=0
-	scrub_pool "$pool" "$d"
-	step "export ${pool}"
-	export_clone "$pool"
-	sync
-	rs_differ=""
-	[ "$(read_sha256 "/dev/${d}p1" 2>/dev/null)" = "$(sha256 -q "$b/esp.img")" ] || rs_differ="${rs_differ}EFI partition, "
-	[ "$(device_head "/dev/${d}p2" "$(wc -c < "$b/gptzfsboot")" | sha256 -q)" = "$(sha256 -q "$b/gptzfsboot")" ] || rs_differ="${rs_differ}legacy boot code, "
-	[ "$(device_head "/dev/${d}" 446 | sha256 -q)" = "$(head -c 446 "$b/pmbr" | sha256 -q)" ] || rs_differ="${rs_differ}protective MBR, "
+	check_restored "$d" "$pool" "$b"
+	rs_differ="${RC_DIFFER}"
 	t2="$(date +%s)"
 	log "rescue complete: drive=${d} pool=${pool} guid=${GUID} elapsed=$((t1 - t0))s check=$((t2 - t1))s${rs_differ:+ differs=${rs_differ%, }}${VF_PROBLEM:+ problem=${VF_PROBLEM%; }}"
 	step "done"

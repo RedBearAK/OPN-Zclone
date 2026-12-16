@@ -18,6 +18,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from test_zclone_bundle import HOST_UUID, OTHER_UUID, SCRIPT, ZcloneCase, write
 from test_zclone_rebuild import DATASETS, RebuildCase
+from test_zclone_stages import PLAIN_FSTAB, BundleStore
 
 
 class StoreCase(ZcloneCase):
@@ -537,6 +538,82 @@ class BundleChecksums(StoreCase):
                 self.assertEqual(self.listed(folder)[name], hashlib.sha256(handle.read()).hexdigest(), name)
         with open(os.path.join(folder, "pmbr")) as handle:
             self.assertEqual(handle.read(), "protective MBR stand-in\n")
+
+
+# Drives as files: /dev/NAME is fx/dev.NAME for dd (both ways) and
+# device_head; the scrub finds nothing.
+DEVICE_FILES = ('scrub_pool() { :; }; '
+                'dd() { i=""; o=""; for a; do case "$a" in if=*) i="${a#if=}" ;; of=*) o="${a#of=}" ;; esac; done; '
+                'case "$i" in /dev/*) i="$FX/dev.${i#/dev/}" ;; esac; case "$o" in /dev/*) o="$FX/dev.${o#/dev/}" ;; esac; '
+                '[ -f "$i" ] || { echo "dd: $i: No such file or directory" >&2; return 1; }; '
+                'if [ -n "$o" ]; then cat "$i" > "$o"; [ ! -f "$FX/bad_write" ] || echo "one bad block" >> "$o"; else cat "$i"; fi; }; '
+                'device_head() { head -c "$2" "$FX/dev.${1#/dev/}"; }; ')
+
+
+class RestoreCheck(BundleStore):
+    """restore-bundle ends with rescue's check (check_restored); the ESP is compared with the recorded checksum."""
+
+    def setUp(self):
+        super().setUp()
+        # A protective MBR of a sector: boot code, then the partition table area.
+        write(os.path.join(self.fx, "boot", "pmbr"), ("pmbr boot code " * 40)[:446] + "T" * 64 + "U\xaa")
+        made = self.run_zclone("create-bundle", self.store, "--keep", "all")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.bundle = os.path.join(self.bundles, sorted(set(os.listdir(self.bundles)) - set(self.before))[0])
+        self.received_fstab(PLAIN_FSTAB)
+        with open(os.path.join(self.bundle, "gptzfsboot"), "rb") as handle:
+            write_bytes(os.path.join(self.fx, "dev.da9p2"), handle.read() + b"\0" * 300)
+        with open(os.path.join(self.bundle, "pmbr"), "rb") as handle:
+            write_bytes(os.path.join(self.fx, "dev.da9"), handle.read()[:446] + b"da9's own partition table" + b"\0" * 40)
+
+    def check(self):
+        return self.harness(DEVICE_FILES + ('export_clone() {{ :; }}; check_restored da9 zclone-D "{}"; '
+                                            'echo "differ=[$RC_DIFFER]"').format(self.bundle))
+
+    def test_a_drive_as_in_the_bundle_differs_in_nothing(self):
+        shutil.copy(os.path.join(self.bundle, "esp.img"), os.path.join(self.fx, "dev.da9p1"))
+        self.assertIn("differ=[]", self.check().stdout)
+
+    def test_the_esp_is_compared_with_the_recorded_checksum(self):
+        # esp.img changed on the store after it was listed, and the drive
+        # holds that changed image: the recorded checksum tells.
+        with open(os.path.join(self.bundle, "esp.img"), "a") as handle:
+            handle.write("changed on the store\n")
+        shutil.copy(os.path.join(self.bundle, "esp.img"), os.path.join(self.fx, "dev.da9p1"))
+        self.assertIn("differ=[EFI partition, ]", self.check().stdout)
+
+    def test_each_part_that_differs_is_named(self):
+        write(os.path.join(self.fx, "dev.da9p2"), "other boot code\n")
+        write(os.path.join(self.fx, "dev.da9"), "Q" * 446)
+        self.assertIn("differ=[EFI partition, legacy boot code, protective MBR, ]", self.check().stdout)
+
+    def restore(self):
+        return self.harness(DEVICE_FILES + 'disk_exists() {{ true; }}; detect_source; cmd_restore "{}" da9'.format(
+            self.bundle), answers="D\nzclone-D\n")
+
+    def clone_state(self):
+        with open(os.path.join(self.state, "state-zclone-D")) as handle:
+            return handle.read()
+
+    def test_a_good_restore_says_match_and_what_was_proven(self):
+        done = self.restore()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("  MATCH  The whole pool read back with 0 errors;", done.stdout)
+        self.assertIn("result=OK\nverified=the whole pool read back with 0 errors; the EFI partition, "
+                      "legacy boot code and protective MBR are the bundle's\n", self.clone_state())
+
+    def test_a_bad_write_says_different_and_ends_with_exit_1(self):
+        write(os.path.join(self.fx, "bad_write"), "")
+        done = self.restore()
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("  DIFFERENT  Not as in the bundle: EFI partition. Do not rely on this drive.", done.stdout)
+        self.assertIn("da9 is not as in the bundle", done.stderr)
+        self.assertIn("result=DIFFERENT\nverified=not as in the bundle: EFI partition\n", self.clone_state())
+
+
+def write_bytes(path, data):
+    with open(path, "wb") as handle:
+        handle.write(data)
 
 
 def subprocess_label(case, label):
