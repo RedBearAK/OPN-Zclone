@@ -9,6 +9,7 @@ Run: python3 -m unittest discover -s tests
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -159,6 +160,73 @@ class Labels(ZcloneCase):
             "zroot@zclone-A-20261102031500", "zroot@zclone-A-20261119224107",
             "zroot@zclone-AB-20261001000000", "zroot@zclone-A-manual", "zroot@zclone-A-", "zroot@2026-11-01-be",
             "zroot@zclone-A-20261124075959x"]))
+
+
+# A disk that fills while a temporary file is written: a stand-in for the
+# tools a writer uses, which writes only the first line and fails when its
+# output is a file whose name holds MARK (found through /proc, so Linux only).
+FULL_DISK = r'''#!/bin/sh
+case "$(READLINK /proc/$$/fd/1 2>/dev/null)" in
+  *MARK*) "REAL" "$@" | HEAD -n 1; exit 1 ;;
+esac
+exec "REAL" "$@"
+'''
+
+
+def fill_disk_for(case, mark, tools=("awk", "grep", "cat")):
+    for tool in tools:
+        path = os.path.join(case.bin, tool)
+        real = os.path.realpath(path)
+        os.remove(path)
+        write(path, FULL_DISK.replace("MARK", mark).replace("REAL", real).replace(
+            "READLINK", shutil.which("readlink")).replace("HEAD", shutil.which("head")))
+        os.chmod(path, 0o755)
+
+
+class OneWriter(Labels):
+    """The registry and the store's policy are written whole, checked and renamed; a failed write stops."""
+
+    def test_a_failed_registry_write_keeps_the_old_registry_and_stops(self):
+        fill_disk_for(self, "registry")
+        for body in ('registry_write remove zclone-spare1', 'registry_write add "zclone-C|u|4|i|5|now"',
+                     'registry_write guid zclone-B uuid-b 999'):
+            done = self.harness('REGISTRY="{}"; {}; echo went on'.format(self.registry, body))
+            self.assertEqual(done.returncode, 1, body + ": " + done.stdout + done.stderr)
+            self.assertNotIn("went on", done.stdout, body)
+            self.assertIn("left as it was", done.stderr, body)
+            with open(self.registry) as handle:
+                self.assertEqual(handle.read(), self.REGISTRY, body)
+            self.assertEqual([f for f in os.listdir(self.state) if f.startswith(".")], [], body)
+
+    def test_forget_clone_on_a_full_disk_keeps_the_registry(self):
+        fill_disk_for(self, "registry")
+        done = subprocess.run(["dash", self.script, "forget-clone", "zclone-B"], capture_output=True, text=True,
+                              input="zclone-B\n", env=self.env(), timeout=60)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        with open(self.registry) as handle:
+            self.assertEqual(handle.read(), self.REGISTRY)
+
+    def test_the_writer_changes_one_entry(self):
+        done = self.harness('REGISTRY="{}"; registry_write remove zclone-spare1; '
+                            'registry_write add "zclone-C|uuid-c|444|ident-c|16000000000|2026-12-16 01:02:03"; '
+                            'registry_write guid zclone-B uuid-b 999'.format(self.registry))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(self.registry) as handle:
+            self.assertEqual(handle.read(), self.REGISTRY.replace(
+                "zclone-spare1|uuid-s|222|ident-s|32023257088|2026-11-19 22:41:07\n", "").replace("|333|", "|999|")
+                + "zclone-C|uuid-c|444|ident-c|16000000000|2026-12-16 01:02:03\n")
+
+    def test_a_failed_policy_write_keeps_the_old_policy_and_stops(self):
+        store = os.path.join(self.tmp, "store", "zclone-bundles")
+        os.makedirs(store)
+        policy = "other=7\nkeep=3\nlast=x\n"
+        write(os.path.join(store, "policy"), policy)
+        fill_disk_for(self, "policy.tmp")
+        done = self.run_zclone("set-keep", "5", os.path.join(self.tmp, "store"))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        with open(os.path.join(store, "policy")) as handle:
+            self.assertEqual(handle.read(), policy)
+        self.assertFalse(os.path.exists(os.path.join(store, "policy.tmp")))
 
 
 def subprocess_label(case, label):

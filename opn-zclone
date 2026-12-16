@@ -1408,18 +1408,47 @@ registry_field() {
 	printf '%s\n' "$1" | cut -d'|' -f"$2"
 }
 
-# Set the pool GUID of the registry entry with label $1 and rawuuid $2 to
-# $3. The new registry is written beside the old one and renamed over it,
-# and only when it has as many lines as the old one and exactly that one
-# entry matched, so a stop at any point leaves one whole file, old or new.
+# The one writer of the registry:
+#   registry_write add LINE              a new entry (six fields)
+#   registry_write remove LABEL          the entry of LABEL
+#   registry_write guid LABEL RAWUUID G  the pool GUID of that entry
+# The new registry is written whole beside the old one and checked (each
+# line six fields, no label twice, the number of lines the change makes,
+# a remove or guid that matched exactly one entry) before it is renamed
+# over the old one. A failed write or check removes the new file, leaves
+# the old registry and stops the run: a stop at any point leaves one whole
+# file, old or new.
+registry_write() {
+	rw_tmp="${STATE_DIR}/.registry-new.$$"
+	mkdir -p "${STATE_DIR}"
+	rw_old=0
+	[ ! -f "${REGISTRY}" ] || rw_old="$(awk 'END { print NR }' "${REGISTRY}")"
+	rw_ok=0
+	case "$1" in
+		add)
+			rw_want=$((rw_old + 1))
+			{ [ ! -f "${REGISTRY}" ] || cat "${REGISTRY}"; printf '%s\n' "$2"; } > "$rw_tmp" && rw_ok=1 ;;
+		remove)
+			rw_want=$((rw_old - 1))
+			awk -F'|' -v l="$2" '$1 == l { n++; next } { print } END { exit (n == 1 ? 0 : 1) }' "${REGISTRY}" > "$rw_tmp" && rw_ok=1 ;;
+		guid)
+			rw_want=$rw_old
+			awk -F'|' -v OFS='|' -v l="$2" -v u="$3" -v g="$4" '
+				$1 == l && $2 == u { $3 = g; n++ }
+				{ print }
+				END { exit (n == 1 ? 0 : 1) }' "${REGISTRY}" > "$rw_tmp" && rw_ok=1 ;;
+	esac
+	if [ "$rw_ok" -eq 1 ] && awk -F'|' -v want="$rw_want" 'NF != 6 || seen[$1]++ { bad = 1 } END { exit (bad || NR != want) }' "$rw_tmp" \
+		&& mv "$rw_tmp" "${REGISTRY}"; then
+		return 0
+	fi
+	rm -f "$rw_tmp"
+	die "could not write the registry '${REGISTRY}' (${1} ${2}); it was left as it was"
+}
+
+# Set the pool GUID of the registry entry with label $1 and rawuuid $2 to $3.
 registry_set_guid() {
-	rs_tmp="${STATE_DIR}/.registry-new.$$"
-	awk -F'|' -v OFS='|' -v l="$1" -v u="$2" -v g="$3" '
-		$1 == l && $2 == u { $3 = g; n++ }
-		{ print }
-		END { exit (n == 1 ? 0 : 1) }' "${REGISTRY}" > "$rs_tmp" || { rm -f "$rs_tmp"; die "registry entry ${1} with rawuuid ${2} not found exactly once in '${REGISTRY}'; registry left unchanged"; }
-	[ "$(awk 'END { print NR }' "$rs_tmp")" -eq "$(awk 'END { print NR }' "${REGISTRY}")" ] || { rm -f "$rs_tmp"; die "rewriting '${REGISTRY}' changed its number of lines; registry left unchanged"; }
-	mv "$rs_tmp" "${REGISTRY}"
+	registry_write guid "$1" "$2" "$3"
 }
 
 # Discover the source from the running system. Everything the script
@@ -2784,7 +2813,7 @@ cmd_register() {
 	set -- $(disk_geometry "$d")
 	mkdir -p "${STATE_DIR}"
 	rm -f "${STATE_DIR}/rebuild-${lbl}" "${STATE_DIR}/facts-${lbl}"    # left by an earlier drive with this label
-	printf '%s|%s|%s|%s|%s|%s\n' "$lbl" "$uuid" "$guid" "$(disk_ident "$d")" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${REGISTRY}"
+	registry_write add "${lbl}|${uuid}|${guid}|$(disk_ident "$d")|${2}|$(date '+%Y-%m-%d %H:%M:%S')"
 	log "create-clone: ${lbl} rawuuid=${uuid} pool_guid=${guid} ident=$(disk_ident "$d")"
 
 	clone_cycle "$d" "$lbl" "$guid"
@@ -2925,8 +2954,7 @@ cmd_unregister() {
 	zfs list -H -o name -t snapshot -d 1 "${POOL}" | sed 's/.*@//' | label_snaps "$lbl" | while read -r s; do
 		zfs destroy -r "${POOL}@${s}"
 	done
-	grep -v "^${lbl}|" "${REGISTRY}" > "${REGISTRY}.tmp" || true
-	mv "${REGISTRY}.tmp" "${REGISTRY}"
+	registry_write remove "$lbl"
 	rm -f "${STATE_DIR}/state-${lbl}" "${STATE_DIR}/rebuild-${lbl}" "${STATE_DIR}/facts-${lbl}"
 	log "forget-clone: ${lbl} removed from registry"
 	if [ -n "$wipe" ] && [ -n "$present" ]; then
@@ -3310,10 +3338,22 @@ policy_get() {
 	sed -n "s/^$1=//p" "${STOREDIR}/policy" | head -n 1
 }
 
+# Set key $1 to $2 (empty: remove the key). Written whole under a
+# temporary name, checked (the other keys all there, $1 as asked) and
+# renamed; a failed write leaves the old policy and stops the run.
 policy_set() {
-	f="${STOREDIR}/policy"
-	{ [ -f "$f" ] && grep -v "^$1=" "$f"; [ -n "$2" ] && printf '%s=%s\n' "$1" "$2"; } > "$f.tmp" || true
-	mv "$f.tmp" "$f"
+	ps_f="${STOREDIR}/policy"
+	ps_tmp="${ps_f}.tmp"
+	ps_others=0
+	[ ! -f "$ps_f" ] || ps_others="$(awk -F= -v k="$1" '$1 != k' "$ps_f" | awk 'END { print NR }')"
+	if { [ ! -f "$ps_f" ] || awk -F= -v k="$1" '$1 != k' "$ps_f"; [ -z "$2" ] || printf '%s=%s\n' "$1" "$2"; } > "$ps_tmp" \
+		&& [ "$(awk -F= -v k="$1" '$1 != k' "$ps_tmp" | awk 'END { print NR }')" -eq "$ps_others" ] \
+		&& [ "$(awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print }' "$ps_tmp")" = "$2" ] \
+		&& mv "$ps_tmp" "$ps_f"; then
+		return 0
+	fi
+	rm -f "$ps_tmp"
+	die "could not write the store's policy '${ps_f}'; it was left as it was"
 }
 
 # One summary line for a bundle directory.
@@ -4053,7 +4093,7 @@ cmd_restore() {
 	if [ "$stock" -eq 0 ]; then
 		set -- $(disk_geometry "$d")
 		mkdir -p "${STATE_DIR}"
-		printf '%s|%s|%s|%s|%s|%s\n' "$lbl" "$uuid" "$guid" "$(disk_ident "$d")" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${REGISTRY}"
+		registry_write add "${lbl}|${uuid}|${guid}|$(disk_ident "$d")|${2}|$(date '+%Y-%m-%d %H:%M:%S')"
 		rm -f "${STATE_DIR}/facts-${lbl}"
 		{
 			printf 'label=%s\n' "$lbl"
