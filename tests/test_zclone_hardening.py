@@ -138,7 +138,7 @@ class Labels(ZcloneCase):
                 self.assertEqual(handle.read(), self.REGISTRY, label)
 
     def test_registry_lookup_compares_the_whole_label(self):
-        done = self.harness('REGISTRY="{}"; registry_lookup zclone-spare && echo found; '
+        done = self.harness('REGISTRY="{}"; registry_lookup zclone-spare && echo found; registry_lookup "zclone-." && echo found; '
                             'registry_lookup zclone-B | cut -d"|" -f3'.format(self.registry))
         self.assertEqual(done.stdout, "333\n", done.stderr)
 
