@@ -2054,7 +2054,8 @@ rebuild_clone_pool() {
 	step "mark ${2} as being rebuilt"
 	mkdir -p "${STATE_DIR}"
 	printf 'rawuuid=%s\nstarted=%s\n' "$3" "$(date '+%Y-%m-%d %H:%M:%S')" > "$rb_pending"
-	rm -f "${STATE_DIR}/facts-${2}"    # they belong to the pool erased below
+	# The facts and the last run's result belong to the pool erased below.
+	rm -f "${STATE_DIR}/facts-${2}" "${STATE_DIR}/state-${2}"
 	log "rebuild: erasing pool ${2} on ${1}p4 (rawuuid ${3}) to make it anew"
 	step "recreate pool ${2} on ${1}p4"
 	zpool labelclear -f "/dev/${1}p4" >/dev/null 2>&1 || true
@@ -2668,16 +2669,17 @@ clone_cycle() {
 	step "copy boot partitions to ${d}"
 	copy_boot_partitions "$d"
 
+	# Until the verification has finished, the state says the copy is
+	# not verified, so a stop in between never leaves result=OK. The copy
+	# itself is whole from here, before the pruning.
+	t1="$(date +%s)"
+	write_clone_state NOT-VERIFIED "the copy finished; its verification did not"
+
 	step "prune snapshots"
 	prune_snapshots "$lbl" "$lbl"
 	prune_snapshots "${POOL}" "$lbl"
 
 	alloc="$(zpool list -Hp -o allocated "$lbl")"
-	t1="$(date +%s)"
-
-	# Until the verification has finished, the state says the copy is
-	# not verified, so a stop in between never leaves result=OK.
-	write_clone_state NOT-VERIFIED "the copy finished; its verification did not"
 	verify_copy "$d" "$lbl" "$guid" "$snap" copied "${STATE_DIR}/facts-${lbl}"
 	sync
 	if [ "${VERIFY_OK}" -eq 1 ]; then

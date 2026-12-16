@@ -16,6 +16,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from test_zclone_bundle import HOST_UUID, OTHER_UUID, ZcloneCase, write
+from test_zclone_rebuild import DATASETS, RebuildCase
 
 
 class StoreCase(ZcloneCase):
@@ -386,6 +387,42 @@ class Wording(ZcloneCase):
         done = self.run_zclone("help", "set-keep")
         self.assertIn("create-bundle --auto-prune\nstill deletes older bundles", done.stdout)
 
+
+class StateAfterAStop(RebuildCase):
+    """The state never says more than what is true after a stop: rebuild and pruning."""
+
+    OLD_STATE = "label=zclone-A\nsnapshot=zclone-A-20261101031500\nresult=OK\nverified=the same\n"
+
+    def test_a_stopped_rebuild_leaves_no_old_result(self):
+        self.shared("zclone-A-20261101031500")
+        self.snap("zclone-B-20261205041500", DATASETS)
+        write(os.path.join(self.fx, "zsnaps"),
+              "".join(line + "\n" for line in self.zsnaps() if not line.startswith("zroot") or "zclone-A-" not in line))
+        write(os.path.join(self.state, "state-zclone-A"), self.OLD_STATE)
+        write(os.path.join(self.state, "facts-zclone-A"), "snapshot=zclone-A-20261101031500\n")
+        write(os.path.join(self.fx, "stop_at"), "create\n")
+        proc = subprocess.run(["dash", "-c", '. "$1"; ' + self.RUN, "harness", self.library], input="zclone-A\n",
+                              capture_output=True, text=True, env=self.env(), start_new_session=True, timeout=60)
+        self.assertEqual(proc.returncode, 143, proc.stdout + proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "state-zclone-A")), "the old result=OK stayed")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "facts-zclone-A")))
+        status = self.harness("detect_source; cmd_status")
+        self.assertNotIn("result=OK", status.stdout)
+
+    def test_a_failed_pruning_leaves_the_copy_finished_state(self):
+        self.shared("zclone-A-20261128231500")
+        self.shared("zclone-A-20261205041500")
+        self.shared("zclone-A-20261210021500")
+        zfs = os.path.join(self.bin, "zfs")
+        with open(zfs) as handle:
+            body = handle.read()
+        write(zfs, body.replace("  destroy)\n", '  destroy)\n    echo "cannot destroy snapshot: dataset is busy" >&2; exit 1\n', 1))
+        done = self.run_clone("yes\n")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        with open(os.path.join(self.state, "state-zclone-A")) as handle:
+            state = handle.read()
+        self.assertIn("result=NOT-VERIFIED\n", state)
+        self.assertIn("verified=the copy finished; its verification did not\n", state)
 
 def subprocess_label(case, label):
     done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,
