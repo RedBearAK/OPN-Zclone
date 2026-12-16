@@ -103,6 +103,8 @@ A clone if you want to be running again in minutes. A bundle if you want several
 | Can run from cron | No | Yes |
 | Can be encrypted | No | Yes, with `age` |
 
+Either one, unless it is an encrypted bundle, holds [every secret the firewall has](#who-can-read-my-passwords-and-keys-on-a-clone-or-bundle).
+
 ### What can I prepare today?
 
 1. Make a clone, and start from it once to see that your firmware can.
@@ -247,9 +249,14 @@ A rebuild erases the clone and makes a full copy, and the drive can't be started
 
 ### Who can read my passwords and keys on a clone or bundle?
 
-Anyone who holds the drive, unless it is an encrypted bundle. A clone is your complete firewall, with its configuration, VPN keys, certificates and password hashes, and it isn't encrypted. Keep it where you would keep a key to your house.
+Anyone who gets hold of it, unless it is an encrypted bundle.
 
-A bundle can be encrypted with `create-bundle --encrypt` or `--recipient`. Its `manifest` file stays readable and shows the host name and serial numbers.
+> [!WARNING]
+> A clone, or a bundle that isn't encrypted, contains all the same secrets as the firewall it was made from: the configuration, passwords and password hashes, VPN keys and certificates. Keep it where you would keep a key to your house, and erase the drive before you give it away or throw it out.
+
+`opn-zclone` can't encrypt a clone.
+
+It can encrypt a bundle, with `create-bundle --encrypt` or `--recipient`. The bundle's `manifest` file still stays readable and shows the host name and serial numbers.
 
 ## Everyday use
 
