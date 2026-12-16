@@ -446,8 +446,10 @@ the system: MATCH, or DIFFERENT (exit 1).
 LABEL is zclone-NAME, NAME being 1 to 16 letters or digits (zclone-A,
 zclone-spare1); without it you are asked for a name. Without DISK you pick
 from a list of attached drives, or connect one when asked.
-Erases: everything on DISK, once the label is typed back. The drive must
-not be the system drive, be in use or be too small.
+Erases: everything on DISK, once the label is typed back. A drive that
+holds a system or another pool is described first, and its name must be
+typed too. The drive must not be the system drive, be in use or be too
+small.
 Disconnect a clone drive after use. On OPNsense the boot guard
 (install-guard) keeps a clone attached at boot from being mounted over
 the running system.
@@ -600,9 +602,9 @@ compared with the bundle's (MATCH, or DIFFERENT and exit 1).
                     labels), as create-primary does; only while this
                     system runs from a clone
 Erases: everything on DISK, once the label (or "zroot") is typed back.
-With --primary, a drive that holds a system is described first and its
-name must be typed too, and another drive with a pool named zroot or a
-stock label makes it refuse.
+A drive that holds a system or another pool is described first and its
+name must be typed too. With --primary, another drive with a pool named
+zroot or a stock label makes it refuse.
 Examples:
   opn-zclone restore-bundle
   opn-zclone restore-bundle --primary da1
@@ -641,7 +643,9 @@ Makes DISK a bundle store: one UFS partition labelled zclone-store,
 mounted at /mnt/zclone-store while a command uses it. Linux can read it
 (read-only), enough to copy bundles off. A README and a copy of this
 script go at its top, for rescue.
-Erases: everything on DISK, once "zclone-store" is typed back.
+Erases: everything on DISK, once "zclone-store" is typed back. A drive
+that holds a system or a pool is described first, and its name must be
+typed too.
 Example:
   opn-zclone create-store da2
 HELP
@@ -1824,10 +1828,16 @@ disk_pool() {
 
 # Does disk $1 hold a system: a ZFS pool, or the stock labels? Sets
 # SYS_POOL (disk_pool's line) and SYS_STOCK (a stock label), either empty.
+# A freebsd-zfs partition whose ZFS label cannot be read counts too
+# (SYS_UNREAD=1): what it holds is not known, so it is not called empty.
 holds_system() {
 	SYS_POOL="$(disk_pool "$1")"
 	SYS_STOCK="$(stock_label "$1")"
-	[ -n "${SYS_POOL}" ] || [ -n "${SYS_STOCK}" ]
+	SYS_UNREAD=""
+	if [ -z "${SYS_POOL}" ] && gpart show "$1" 2>/dev/null | awk '$4 == "freebsd-zfs" { f = 1 } END { exit !f }'; then
+		SYS_UNREAD=1
+	fi
+	[ -n "${SYS_POOL}" ] || [ -n "${SYS_STOCK}" ] || [ -n "${SYS_UNREAD}" ]
 }
 
 # PV_VER: the version of the system on pool $2 (GUID $1): OPNsense's from
@@ -1879,6 +1889,7 @@ pool_version() {
 system_text() {
 	set -- "$1" $(disk_geometry "$1")
 	st_pool="none found"; st_ver="could not be read"; st_when="could not be read"
+	[ -z "${SYS_UNREAD:-}" ] || st_pool="a ZFS partition whose label could not be read"
 	if [ -n "${SYS_POOL}" ]; then
 		set -- $1 $2 $3 ${SYS_POOL}
 		st_pool="pool '$4'"
@@ -1888,7 +1899,9 @@ system_text() {
 		pool_version "$5" "$4" || true
 		st_ver="${PV_VER:-could not be read}"
 	fi
-	if [ -z "${SYS_STOCK}" ] && [ "${4:-}" != "${STOCK_POOL}" ]; then
+	if [ -n "${SYS_UNREAD:-}" ] && [ -z "${SYS_STOCK}" ]; then
+		msg "$1 HOLDS A ZFS PARTITION that could not be read, and whatever is on it is lost when the drive is erased:"
+	elif [ -z "${SYS_STOCK}" ] && [ "${4:-}" != "${STOCK_POOL}" ]; then
 		msg "$1 HOLDS A ZFS POOL ($4), which is lost when the drive is erased:"
 	else
 		msg "$1 HOLDS A SYSTEM, which is lost when the drive is erased:"
@@ -1897,6 +1910,26 @@ system_text() {
 	msg "  pool:       ${st_pool}"
 	msg "  version:    ${st_ver}"
 	msg "  last used:  ${st_when}"
+}
+
+# create-clone, create-store and restore-bundle (as a clone): a drive
+# that holds a system or another pool, or a ZFS partition that cannot be
+# read, is described and its name must be typed back first, as
+# confirm_erase does. A blank drive, a registered clone of this system
+# and a bundle store keep only the command's own question.
+confirm_name_if_system() {
+	[ "$(part_label "$1" 1)" != "${STORE_LABEL}" ] || return 0
+	cn_lbl="$(part_label "$1" 4)"
+	case "$cn_lbl" in
+		"${LABEL_PREFIX}"?*)
+			if cn_entry="$(registry_lookup "$cn_lbl")" && [ "$(part_rawuuid "$1" 4)" = "$(registry_field "$cn_entry" 2)" ]; then
+				return 0
+			fi ;;
+	esac
+	holds_system "$1" || return 0
+	system_text "$1"
+	msg "To erase it anyway, type the drive's name first."
+	confirm_exact "$1"
 }
 
 # The questions before disk $1 is erased. When it holds a system (a ZFS
@@ -2871,6 +2904,7 @@ cmd_register() {
 		[ "$lbl" != "${POOL}" ] || die "${lbl} is the running source pool's name"
 	fi
 
+	confirm_name_if_system "$d"
 	msg "CREATE-CLONE will DESTROY everything on ${d} and make it clone ${lbl}."
 	confirm_exact "$lbl"
 	drive_recheck "$d"
@@ -4214,6 +4248,7 @@ cmd_restore() {
 		[ "$lbl" != "${POOL}" ] || die "${lbl} is the running source pool's name"
 		pool="$lbl"; efil="${lbl}-efi"; bootl="${lbl}-boot"; swapl="${lbl}-swap"; zfsl="$lbl"
 		refuse_imported_pool "$pool"
+		confirm_name_if_system "$d"
 		msg "RESTORE will DESTROY everything on ${d} and make it clone ${lbl} from this bundle."
 		confirm_exact "$lbl"
 	else
@@ -4926,6 +4961,7 @@ cmd_store() {
 			${LABEL_PREFIX}*) registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; forget it first ('opn-zclone forget-clone')" ;;
 		esac
 		show_drive "$d"
+		confirm_name_if_system "$d"
 		msg "CREATE-STORE will DESTROY everything on ${d} and make it a UFS bundle store."
 		confirm_exact "${STORE_LABEL}"
 		drive_recheck "$d"

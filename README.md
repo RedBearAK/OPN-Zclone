@@ -150,7 +150,7 @@ Set up a new clone drive. This erases it, then makes the first full copy:
 opn-zclone create-clone
 ```
 
-You pick the drive from a list and give it a name. To refresh it later, plug it in and run:
+You pick the drive from a list and give it a name. If the drive still holds a system or another pool, the command shows what is on it and asks for the drive's name too before it erases it (as `create-store` and `restore-bundle` do). To refresh it later, plug it in and run:
 
 ```
 opn-zclone refresh-clone

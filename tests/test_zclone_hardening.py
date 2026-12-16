@@ -10,6 +10,7 @@ Run: python3 -m unittest discover -s tests
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -780,6 +781,93 @@ class OnExitExport(ZcloneCase):
                       "firewall without that drive.", after)
         self.assertIn("exported zclone-Q, which this run had imported", after)
 
+
+OLD_SYSTEM_GPART = r'''echo "gpart $*" >> "$FX/gpart.log"
+case "$1 $2" in
+  "show nda0") printf '=>  40  1000215136  nda0  GPT  (477G)\n  40  532480  1  efi  (260M)\n  532520  1024  2  freebsd-boot  (512K)\n' ;;
+  "show -l") [ -f "$FX/$3.labels" ] && cat "$FX/$3.labels" ;;
+  "show da"*) [ -f "$FX/$2.types" ] && cat "$FX/$2.types" ;;
+esac
+exit 0'''
+
+OLD_SYSTEM_ZDB = r'''for a; do :; done
+case "$a" in
+  /dev/da7p4) [ "$1" = -lu ] && { printf '    Uberblock[3]\n\ttimestamp = 1764900000 UTC = Fri Dec  5 02:00:00 2025\n'; exit 0; }
+              printf "    name: 'zroot'\n    pool_guid: 9081726354\n" ;;
+  *) echo "failed to unpack label 0" >&2; exit 1 ;;
+esac'''
+
+TYPES = ("=>  40  125045344  {0}  GPT  (60G)\n  40  532480  1  efi  (260M)\n  532520  1024  2  freebsd-boot  (512K)\n"
+         "  533544  4194304  3  freebsd-swap  (2.0G)\n  4727848  120317536  4  freebsd-zfs  (57G)\n")
+LABELS = ("=>  40  125045344  {0}  GPT  (60G)\n  40  532480  1  {1}  (260M)\n  532520  1024  2  {2}  (512K)\n"
+          "  533544  4194304  3  {3}  (2.0G)\n  4727848  120317536  4  {4}  (57G)\n")
+
+
+class NameQuestion(BundleStore):
+    """create-clone, create-store and restore-bundle ask for the drive's name first when it holds a system or a pool."""
+
+    def setUp(self):
+        super().setUp()
+        self.disks(nda0=(512, 512110190592), da7=(512, 64023257088), da8=(512, 32023257088), da9=(512, 64023257088))
+        for name, body in (("gpart", OLD_SYSTEM_GPART), ("zdb", OLD_SYSTEM_ZDB)):
+            write(os.path.join(self.bin, name), "#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(self.bin, name), 0o755)
+        # da7: an old OPNsense drive, stock labels and a readable pool zroot.
+        write(os.path.join(self.fx, "da7.types"), TYPES.format("da7"))
+        write(os.path.join(self.fx, "da7.labels"), LABELS.format("da7", "efiboot0", "gptboot0", "swap0", "zfs0"))
+        # da8: a ZFS partition whose label cannot be read, under labels of someone's own.
+        write(os.path.join(self.fx, "da8.types"), TYPES.format("da8"))
+        write(os.path.join(self.fx, "da8.labels"), LABELS.format("da8", "esp", "boot", "swapA", "data"))
+        # da9: blank.
+
+    STOP = 'drive_recheck() { echo "REACHED the first change on $1"; exit 0; }; disk_exists() { true; }; detect_source; '
+
+    def questions(self, out):
+        return re.findall(r'Type exactly "([^"]+)"', out)
+
+    def test_create_clone_onto_an_old_system_asks_its_name_first(self):
+        done = self.harness(self.STOP + "cmd_register da7", answers="C\nda7\nzclone-C\n")
+        self.assertIn("REACHED the first change on da7", done.stdout, done.stderr)
+        self.assertIn("da7 HOLDS A SYSTEM, which is lost when the drive is erased:", done.stdout)
+        self.assertIn("  pool:       pool 'zroot'", done.stdout)
+        self.assertEqual(self.questions(done.stdout), ["da7", "zclone-C"])
+
+    def test_a_wrong_name_stops_before_anything(self):
+        done = self.harness(self.STOP + "cmd_register da7", answers="C\nzclone-C\nzclone-C\n")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("aborted by user", done.stderr)
+        self.assertNotIn("REACHED", done.stdout)
+
+    def test_an_unreadable_zfs_partition_counts_as_holding_something(self):
+        done = self.harness(self.STOP + "cmd_store init da8", answers="da8\nzclone-store\n")
+        self.assertIn("REACHED the first change on da8", done.stdout, done.stderr)
+        self.assertIn("da8 HOLDS A ZFS PARTITION that could not be read", done.stdout)
+        self.assertEqual(self.questions(done.stdout), ["da8", "zclone-store"])
+
+    def test_a_blank_drive_keeps_the_one_question(self):
+        for body, answers, word in (("cmd_register da9", "C\nzclone-C\n", "zclone-C"),
+                                    ("cmd_store init da9", "zclone-store\n", "zclone-store")):
+            done = self.harness(self.STOP + body, answers=answers)
+            self.assertIn("REACHED the first change on da9", done.stdout, done.stderr)
+            self.assertEqual(self.questions(done.stdout), [word], body)
+
+    def test_restore_bundle_as_a_clone_asks_too(self):
+        made = self.run_zclone("create-bundle", self.store, "--keep", "all")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        bundle = os.path.join(self.bundles, sorted(set(os.listdir(self.bundles)) - set(self.before))[0])
+        done = self.harness(self.STOP + 'cmd_restore "{}" da7'.format(bundle), answers="E\nda7\nzclone-E\n")
+        self.assertIn("REACHED the first change on da7", done.stdout, done.stderr)
+        self.assertEqual(self.questions(done.stdout), ["da7", "zclone-E"])
+
+    def test_a_registered_clone_and_a_store_keep_their_question(self):
+        write(os.path.join(self.state, "registry"), "zclone-F|uuid-da8p4|55|ident-da8|32023257088|2026-12-01 00:00:00\n")
+        write(os.path.join(self.fx, "da8.labels"), LABELS.format("da8", "zclone-F-efi", "zclone-F-boot", "zclone-F-swap", "zclone-F"))
+        done = self.harness('gpart() { case "$1" in list) printf "4. Name: da8p4\\n   rawuuid: uuid-da8p4\\n" ;; '
+                            '*) command gpart "$@" ;; esac; }; confirm_name_if_system da8; echo "no question"')
+        self.assertIn("no question", done.stdout, done.stderr)
+        write(os.path.join(self.fx, "da8.labels"), "=>  40  125045344  da8  GPT  (60G)\n  40  125045304  1  zclone-store  (60G)\n")
+        done = self.harness("confirm_name_if_system da8; echo 'no question'")
+        self.assertIn("no question", done.stdout, done.stderr)
 
 # Drives as files: /dev/NAME is fx/dev.NAME for dd (both ways) and
 # device_head; the scrub finds nothing.

@@ -76,8 +76,10 @@ class PartitionNames(WipeCase):
         self.assertIn("no such drive: 'da7p1' ('opn-zclone list-drives' shows the drives)", done.stderr)
 
     def test_a_whole_drive_by_its_dev_name_is_taken(self):
+        # The stand-in zdb reads no label, so the ZFS partition counts as
+        # holding something unknown and the drive's name is asked first.
         done = self.harness(self.BODY.replace('disk_exists() { [ -f "$FX/dev/$1" ]; }; ', "") + "cmd_erase clear /dev/da1",
-                            answers="clear da1\n")
+                            answers="da1\nclear da1\n")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("==> da1 is cleared", done.stdout)
 
