@@ -3349,7 +3349,7 @@ cmd_bundle() {
 		case "$1" in
 			--encrypt) enc="age-passphrase" ;;
 			--recipient) [ $# -ge 2 ] || usage "--recipient needs an age public key"; enc="age-recipient"; recipient="$2"; shift ;;
-			--keep) [ $# -ge 2 ] || usage "--keep needs N or all"; keep="$2"; shift; case "$keep" in all) ;; ''|*[!0-9]*|0) die "--keep needs a whole number of 1 or more, or 'all'" ;; esac ;;
+			--keep) [ $# -ge 2 ] || usage "--keep needs N or all"; keep="$2"; shift; [ "$keep" = all ] || keep_count_ok "$keep" || die "--keep needs a whole number from 1 to 9999, or 'all'" ;;
 			--auto-prune) autoprune=1 ;;
 			--group) [ $# -ge 2 ] || usage "--group needs a NAME"; GROUP_OVERRIDE="$2"; shift ;;
 			-*) usage "unknown option '$1'" "$1" ;;
@@ -3366,9 +3366,14 @@ cmd_bundle() {
 	assert_source_ok
 	warn_if_no_hook
 	resolve_store "$store" create
-	[ -n "$keep" ] || keep="$(policy_get keep)"
+	if [ -z "$keep" ]; then
+		keep="$(policy_get keep)"
+		if [ -n "$keep" ] && [ "$keep" != all ] && ! keep_count_ok "$keep"; then
+			warn "the store's policy says keep='${keep}', which is not a whole number from 1 to 9999; nothing is pruned (set it again with 'opn-zclone set-keep N')"
+			keep=""
+		fi
+	fi
 	[ "$keep" != all ] || keep=""
-	case "$keep" in ''|*[!0-9]*|0) keep="" ;; esac
 
 	set -- $(disk_geometry "${SRC_DISK}")
 	srcsec="$1"; srcbytes="$2"
@@ -3605,17 +3610,30 @@ make_room_for_bundle() {
 	return 0
 }
 
+# Is $1 a count of bundles to keep: 1 to 9999, digits only, no leading
+# zero. The one check for --keep, set-keep, prune-bundles and the store's
+# policy, so a test on the count can never fail on its form.
+keep_count_ok() {
+	case "$1" in
+		[1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) return 0 ;;
+	esac
+	return 1
+}
+
 # Delete this system's oldest bundles in STOREDIR beyond N. Other
-# systems' bundles are never touched. Arguments: N
+# systems' bundles are never touched; a bundle is removed only when the
+# test that it is beyond N is true. Arguments: N
 prune_my_bundles() {
 	keep="$1"
+	keep_count_ok "$keep" || die "not a count of bundles to keep: '${keep}'"
 	n=0
 	for b in $(my_bundles); do
 		n=$((n + 1))
-		[ "$n" -le "$keep" ] && continue
-		msg "Pruning $(basename "$b")"
-		rm -rf "$b"
-		log "prune: removed bundle $(basename "$b") (keeping ${keep} for $(hostname), group $(host_group))"
+		if [ "$n" -gt "$keep" ]; then
+			msg "Pruning $(basename "$b")"
+			rm -rf "$b"
+			log "prune: removed bundle $(basename "$b") (keeping ${keep} for $(hostname), group $(host_group))"
+		fi
 	done
 	[ "$n" -gt "$keep" ] || msg "Nothing to prune: ${n} bundle(s) for this system, keeping ${keep}."
 }
@@ -3628,7 +3646,7 @@ cmd_set_keep() {
 			*) [ -z "$store" ] || usage "too many arguments"; store="$a" ;;
 		esac
 	done
-	case "$keep" in all) ;; ''|*[!0-9]*|0) die "set-keep needs a whole number of 1 or more, or 'all'" ;; esac
+	[ "$keep" = all ] || keep_count_ok "$keep" || die "set-keep needs a whole number from 1 to 9999, or 'all'"
 	resolve_store "$store" create
 	if [ "$keep" = all ]; then
 		policy_set keep ""
@@ -3652,8 +3670,13 @@ cmd_prune_bundles() {
 	done
 	resolve_store "$store"
 	[ -d "${STOREDIR}" ] || die "no ${BUNDLE_SUBDIR} directory under ${store:-${STORE_MNT}}"
-	[ -n "$keep" ] || keep="$(policy_get keep)"
-	case "$keep" in ''|*[!0-9]*|0) die "prune-bundles needs the number of bundles to keep (1 or more), and this store has no keep policy ('opn-zclone set-keep N')" ;; esac
+	if [ -n "$keep" ]; then
+		keep_count_ok "$keep" || die "prune-bundles needs a whole number from 1 to 9999 of bundles to keep"
+	else
+		keep="$(policy_get keep)"
+		[ -n "$keep" ] || die "prune-bundles needs the number of bundles to keep (1 to 9999), and this store has no keep policy ('opn-zclone set-keep N')"
+		keep_count_ok "$keep" || die "the store's policy says keep='${keep}', which is not a whole number from 1 to 9999; set it again with 'opn-zclone set-keep N'"
+	fi
 	prune_my_bundles "$keep"
 	store_release
 }
