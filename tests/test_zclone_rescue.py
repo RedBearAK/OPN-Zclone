@@ -84,7 +84,9 @@ COPIED = ('restore_write() { echo "WRITTEN $1 $2 $3 $4 $5 $6"; UUID=uuid-new; GU
           'echo zroot >> "$FX/pools"; }; scrub_pool() { echo "SCRUBBED $1 $2"; VF_PROBLEM="${SCRUB_PROBLEM:-}"; }; '
           'sha256() { [ "$1" = -q ] && shift; case "${1:-}" in /dev/*) f="$FX/dev.${1#/dev/}"; [ -f "$f" ] || return 1; set -- "$f" ;; esac; '
           'if [ $# -eq 0 ]; then sha256sum | cut -d" " -f1; else sha256sum "$1" | cut -d" " -f1; fi; }; '
-          'device_head() { head -c "$2" "$FX/dev.${1#/dev/}"; }; ')
+          'device_head() { head -c "$2" "$FX/dev.${1#/dev/}"; }; '
+          'dd() { for a; do case "$a" in if=*) i="${a#if=}" ;; esac; done; case "$i" in /dev/*) i="$FX/dev.${i#/dev/}" ;; esac; '
+          '[ -f "$i" ] || { echo "dd: $i: No such file or directory" >&2; return 1; }; cat "$i"; }; ')
 
 
 class RescueCase(RecheckCase):

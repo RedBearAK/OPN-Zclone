@@ -8,6 +8,7 @@ stand-ins for the FreeBSD tools; none of them touches a device.
 Run: python3 -m unittest discover -s tests
 """
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from test_zclone_bundle import HOST_UUID, OTHER_UUID, ZcloneCase, write
+from test_zclone_bundle import HOST_UUID, OTHER_UUID, SCRIPT, ZcloneCase, write
 from test_zclone_rebuild import DATASETS, RebuildCase
 
 
@@ -423,6 +424,49 @@ class StateAfterAStop(RebuildCase):
             state = handle.read()
         self.assertIn("result=NOT-VERIFIED\n", state)
         self.assertIn("verified=the copy finished; its verification did not\n", state)
+
+class DeviceReads(ZcloneCase):
+    """read_sha256: devices are read through dd in 1 MiB blocks, and a failing stage is noticed."""
+
+    DD = ('dd() { echo "dd $*" >> "$FX/dd.args"; for a; do case "$a" in if=*) i="${a#if=}" ;; esac; done; '
+          'case "$(cat "$FX/dd_mode" 2>/dev/null)" in fail) head -c 7 "$i"; echo "dd: $i: Input/output error" >&2; return 1 ;; esac; '
+          'cat "$i"; }; ')
+
+    def setUp(self):
+        super().setUp()
+        self.esp = os.path.join(self.fx, "esp-partition")
+        with open(self.esp, "wb") as handle:
+            handle.write(b"FAT32 boot sector " + bytes(range(256)) * 37 + b" EFI/BOOT/BOOTX64.EFI")
+        with open(self.esp, "rb") as handle:
+            self.want = hashlib.sha256(handle.read()).hexdigest()
+
+    def test_the_checksum_is_of_what_dd_read_in_1_mib_blocks(self):
+        done = self.harness(self.DD + 'read_sha256 "{}"'.format(self.esp))
+        self.assertEqual(done.stdout, self.want + "\n", done.stderr)
+        with open(os.path.join(self.fx, "dd.args")) as handle:
+            self.assertEqual(handle.read(), "dd if={} bs=1m status=none\n".format(self.esp))
+
+    def test_a_copy_gets_the_same_bytes(self):
+        copy = os.path.join(self.tmp, "esp.img")
+        done = self.harness(self.DD + 'read_sha256 "{}" "{}"'.format(self.esp, copy))
+        self.assertEqual(done.stdout, self.want + "\n", done.stderr)
+        with open(copy, "rb") as handle, open(self.esp, "rb") as source:
+            self.assertEqual(handle.read(), source.read())
+
+    def test_a_failing_read_or_copy_gives_no_checksum(self):
+        write(os.path.join(self.fx, "dd_mode"), "fail")
+        done = self.harness(self.DD + 'read_sha256 "{}" && echo GOT || echo "NONE $?"'.format(self.esp))
+        self.assertEqual(done.stdout, "NONE 1\n", done.stderr)
+        os.remove(os.path.join(self.fx, "dd_mode"))
+        done = self.harness(self.DD + 'read_sha256 "{}" "{}" && echo GOT || echo "NONE $?"'.format(
+            self.esp, os.path.join(self.tmp, "no-such-folder", "esp.img")))
+        self.assertEqual(done.stdout, "NONE 1\n", done.stderr)
+        self.assertEqual([f for f in os.listdir(self.state) if f.startswith(".")], [])
+
+    def test_no_raw_device_is_given_to_sha256(self):
+        with open(SCRIPT) as handle:
+            self.assertNotRegex(handle.read(), r'sha256 -q "/dev/')
+
 
 def subprocess_label(case, label):
     done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,

@@ -32,7 +32,7 @@ SCRIPT = os.path.join(REPO, "opn-zclone")
 SH = shutil.which("dash") or "/bin/sh"
 
 BASICS = ("dash", "awk", "sed", "grep", "head", "tail", "cat", "tr", "wc", "date", "sort", "cut", "mkdir", "rm",
-          "rmdir", "mv", "cp", "chmod", "sleep", "basename", "dirname")
+          "rmdir", "mv", "cp", "chmod", "sleep", "basename", "dirname", "tee")
 
 # The script's line that puts the system's folders first in PATH.
 STD_PATH_LINE = 'STD_PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin"'

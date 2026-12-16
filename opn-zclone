@@ -984,7 +984,7 @@ need_root() {
 # checked where a stream is encrypted or decrypted, and service by install
 # on OPNsense only; camcontrol (disk_removable) and trim (wipe-drive) are
 # used when present. help, version, changelog and action-text need none.
-TOOLS_BASE="awk sed grep sort cut tr head tail date mkdir rmdir rm mv cp chmod cat wc id logger sysctl mount sleep basename dirname sync"
+TOOLS_BASE="awk sed grep sort cut tr head tail date mkdir rmdir rm mv cp chmod cat wc id logger sysctl mount sleep basename dirname sync tee"
 TOOLS_DISKS="zpool zfs zdb gpart glabel diskinfo umount swapctl"
 tools_for() {
 	case "$1" in
@@ -1948,8 +1948,8 @@ write_bootcode_from() {
 # for the state file either way.
 copy_boot_partitions() {
 	d="$1"
-	ESP_SHA="$(sha256 -q "/dev/${SRC_DISK}p${ESP_INDEX}")"
-	cb_target="$(sha256 -q "/dev/${d}p1" 2>/dev/null)" || cb_target=""
+	ESP_SHA="$(read_sha256 "/dev/${SRC_DISK}p${ESP_INDEX}")" || die "could not read the EFI system partition '/dev/${SRC_DISK}p${ESP_INDEX}'"
+	cb_target="$(read_sha256 "/dev/${d}p1" 2>/dev/null)" || cb_target=""
 	if [ -n "${ESP_SHA}" ] && [ "$cb_target" = "${ESP_SHA}" ]; then
 		msg "EFI system partition on ${d} is already the same as the source's; not recopied"
 	else
@@ -2293,6 +2293,35 @@ uses_text() {
 }
 
 # The first $2 bytes of device $1, read whole sectors at a time.
+# sha256 of all that is read from $1 (a device or a file), read by dd in
+# 1 MiB blocks: sha256 reads a device in small blocks, which on a USB
+# drive takes minutes for an EFI partition (17 min against 50 s for
+# 260 MiB). With $2, the same bytes are written to file $2 on their way,
+# so the checksum is of what was written there, not of a read back.
+# Prints the checksum; prints nothing and returns 1 when the read, the
+# copy or the checksum failed (each stage leaves a flag file when it
+# succeeds, as a pipeline's status is only its last command's).
+read_sha256() {
+	rs_readok="${STATE_DIR}/.read-ok.$$"
+	rs_copyok="${STATE_DIR}/.copy-ok.$$"
+	mkdir -p "${STATE_DIR}"
+	rm -f "$rs_readok" "$rs_copyok"
+	if [ -n "${2:-}" ]; then
+		rs_sum="$({ if dd if="$1" bs=1m status=none; then : > "$rs_readok"; fi; } \
+			| { if tee "$2"; then : > "$rs_copyok"; fi; } | sha256 -q)" || rs_sum=""
+	else
+		rs_sum="$({ if dd if="$1" bs=1m status=none; then : > "$rs_readok"; fi; } | sha256 -q)" || rs_sum=""
+		: > "$rs_copyok"
+	fi
+	if [ -e "$rs_readok" ] && [ -e "$rs_copyok" ] && [ -n "$rs_sum" ]; then
+		rm -f "$rs_readok" "$rs_copyok"
+		printf '%s\n' "$rs_sum"
+		return 0
+	fi
+	rm -f "$rs_readok" "$rs_copyok"
+	return 1
+}
+
 device_head() {
 	set -- "$1" "$2" $(diskinfo "$1" | awk '{ print $2 }')
 	dd if="$1" bs="$3" count=$(( ($2 + $3 - 1) / $3 )) 2>/dev/null | head -c "$2"
@@ -2359,10 +2388,10 @@ side_facts() {
 	# EFI boot, read from the drives. On the clone the boot code is read
 	# for the length the copy wrote (VF_BOOT_BYTES, recorded with it).
 	if [ "$sf_side" = source ]; then
-		sf_esp="$(sha256 -q "/dev/${SRC_DISK}p${ESP_INDEX}" 2>/dev/null)" || sf_esp=""
+		sf_esp="$(read_sha256 "/dev/${SRC_DISK}p${ESP_INDEX}" 2>/dev/null)" || sf_esp=""
 		[ -z "${BOOT_INDEX}" ] || sf_legacy="$(legacy_boot_sha)"
 	else
-		sf_esp="$(sha256 -q "/dev/${sf_own}p1" 2>/dev/null)" || sf_esp=""
+		sf_esp="$(read_sha256 "/dev/${sf_own}p1" 2>/dev/null)" || sf_esp=""
 		[ -z "${BOOT_INDEX}" ] || sf_legacy="$(device_head "/dev/${sf_own}p2" "${VF_BOOT_BYTES:-$(wc -c < /boot/gptzfsboot)}" | sha256 -q) $(device_head "/dev/${sf_own}" 446 | sha256 -q)"
 	fi
 	sf_show="$(printf '%.8s' "${sf_esp:-unreadable}")"
@@ -4370,7 +4399,7 @@ cmd_rescue() {
 	export_clone "$pool"
 	sync
 	rs_differ=""
-	[ "$(sha256 -q "/dev/${d}p1" 2>/dev/null)" = "$(sha256 -q "$b/esp.img")" ] || rs_differ="${rs_differ}EFI partition, "
+	[ "$(read_sha256 "/dev/${d}p1" 2>/dev/null)" = "$(sha256 -q "$b/esp.img")" ] || rs_differ="${rs_differ}EFI partition, "
 	[ "$(device_head "/dev/${d}p2" "$(wc -c < "$b/gptzfsboot")" | sha256 -q)" = "$(sha256 -q "$b/gptzfsboot")" ] || rs_differ="${rs_differ}legacy boot code, "
 	[ "$(device_head "/dev/${d}" 446 | sha256 -q)" = "$(head -c 446 "$b/pmbr" | sha256 -q)" ] || rs_differ="${rs_differ}protective MBR, "
 	t2="$(date +%s)"

@@ -43,7 +43,7 @@ def which(tool):
 
 
 BASICS = ("dash", "awk", "grep", "head", "tail", "cat", "tr", "wc", "date", "sort", "cut", "mkdir",
-          "rm", "mv", "chmod", "du", "basename", "uname", "sleep", "printf", "find", "mktemp")
+          "rm", "mv", "chmod", "du", "basename", "uname", "sleep", "printf", "find", "mktemp", "tee")
 
 # The script's line that puts the system's folders first in PATH.
 STD_PATH_LINE = 'STD_PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin"'
@@ -146,9 +146,10 @@ case "$1 $2" in
 esac
 exit 0''',
     "camcontrol": "exit 1",
-    "dd": r'''for a; do case "$a" in of=*) of="${a#of=}" ;; esac; done
-case "$of" in /dev/*) ;; *) printf 'EFI image %s\n' "$*" > "$of" ;; esac''',
+    "dd": r'''of=""; for a; do case "$a" in of=*) of="${a#of=}" ;; if=*) in="${a#if=}" ;; esac; done
+case "$of" in "") printf 'EFI image of %s\n' "$in" ;; /dev/*) ;; *) printf 'EFI image %s\n' "$*" > "$of" ;; esac''',
     "sha256": r'''[ "$1" = -q ] && shift
+if [ $# -eq 0 ]; then sha256sum | cut -d' ' -f1; exit 0; fi
 sha256sum "$1" | cut -d' ' -f1''',
     "stat": r'''wc -c < "$3" | tr -d ' ' ''',
     "df": r'''if [ "$1" = -T ]; then printf 'Filesystem Type\n/dev/gpt/zclone-store ufs 1 1 1 1%% /x\n'
