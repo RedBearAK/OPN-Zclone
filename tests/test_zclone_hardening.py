@@ -92,6 +92,14 @@ class KeepCounts(StoreCase):
             self.assertIn("1 to 9999", done.stderr, count)
             self.assertEqual(sorted(os.listdir(self.bundles)), self.before, count)
 
+    def test_the_loop_removes_nothing_when_its_test_cannot_be_made(self):
+        """With the count check out of the way, a count test(1) cannot compare must not remove a bundle."""
+        for count in ("99999999999999999999", "two", ""):
+            done = self.harness('keep_count_ok() {{ return 0; }}; STOREDIR="{}"; prune_my_bundles "{}"'.format(
+                self.bundles, count))
+            self.assertEqual(sorted(os.listdir(self.bundles)), self.before, count + ": " + done.stdout + done.stderr)
+            self.assertNotIn("Pruning", done.stdout, count)
+
     def test_a_good_count_still_prunes_the_oldest(self):
         done = self.run_zclone("prune-bundles", self.store, "1")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
