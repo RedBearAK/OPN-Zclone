@@ -245,7 +245,7 @@ On a running OPNsense system with `opn-zclone` installed, with the store and the
 opn-zclone restore-bundle
 ```
 
-You choose the bundle, then the drive. The checksums are verified before the drive is erased. At the end, as with `rescue`, the whole pool is read back from the drive and its boot files are compared with the bundle; it says `MATCH`, or `DIFFERENT` and do not rely on that drive. For a bundle encrypted with a passphrase, the passphrase is asked for after that; if you mistype it, run the restore again. Each bundle also carries a copy of the script and a `README.txt` with the steps for doing it by hand.
+You choose the bundle, then the drive. The checksums are verified before the drive is erased. At the end, as with `rescue`, the whole pool is read back from the drive and its boot files are compared with the bundle. It says `MATCH`; if it says `DIFFERENT` or `FAILED`, do not rely on that drive. For a bundle encrypted with a passphrase, the passphrase is asked for after that; if you mistype it, run the restore again. Each bundle also carries a copy of the script and a `README.txt` with the steps for doing it by hand.
 
 ### When the firewall's drive has died and you only have a bundle store
 
