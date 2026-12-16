@@ -1,0 +1,229 @@
+# OPN-Zclone
+
+Bootable copies of a running OPNsense firewall, on another drive or as files.
+
+`opn-zclone` is a single shell script. It uses ZFS snapshots and `zfs send` to copy the system you are running onto a USB stick, an SSD in an enclosure, or any other drive that is big enough. If the internal drive dies, you boot from the copy. It can also save the system as a "bundle", a folder of files on an ordinary drive, and turn that back into a bootable drive later.
+
+> **This tool erases drives.** Every command that does so shows you the drive first and asks you to type a confirmation. Read what it shows. You use it at your own risk, and you should have a separate backup of your OPNsense configuration.
+
+## What it does
+
+- Makes a bootable clone of the running system on a larger or smaller drive, and refreshes it later by sending only what changed
+- Turns a clone back into a permanent internal drive with the standard OPNsense names
+- Saves the system as a bundle, with optional encryption, and restores a bundle to a new bootable drive
+- Keeps a set number of bundles, and can run unattended from the OPNsense cron page
+- Keeps a clone drive that was left plugged in from being mounted over the running system at startup
+- Refuses drives that belong to the running system or are in use
+
+It always copies the system it is running on. To copy a clone, boot from it.
+
+## What you need
+
+| Requirement | Details |
+|---|---|
+| System | OPNsense with a ZFS root. Developed on OPNsense 26.7 (FreeBSD 15.1) |
+| Source drive | GPT, with an EFI system partition and the root pool on a partition. The standard ZFS install looks like this |
+| Target drive | 12 GiB or more, with room for your data plus 30%, and the same sector size as the source drive |
+| Encryption of bundles | The `age` program, only if you want it. OPNsense's package repository does not have it: download the `freebsd` build from the [age releases](https://github.com/FiloSottile/age/releases) and put its `age` file in `/usr/local/bin` |
+
+Not supported: an encrypted root, whole-disk pools, more than one swap entry, and Linux. Only the boot partitions and the root pool are copied; other pools are not. A mirrored root becomes a single-drive clone.
+
+Plain FreeBSD with a standard ZFS install has much the same layout, but this is **untested** there.
+
+## Install
+
+You need an OPNsense firewall installed on ZFS (the usual choice) and its shell as root: on the console or over SSH, log in as root and choose option 8, "Shell".
+
+Paste this one line and press Enter:
+
+```
+fetch -o /tmp/opn-zclone https://github.com/RedBearAK/OPN-Zclone/releases/latest/download/opn-zclone && sh /tmp/opn-zclone install
+```
+
+It downloads the newest release and installs it. Nothing else is downloaded, no drive is touched and no question is asked. When it is done it lists what it did:
+
+| What | Where |
+|---|---|
+| The command `opn-zclone` | `/usr/local/sbin/opn-zclone` |
+| The boot guard, which keeps a clone drive left attached at boot from being mounted over the running firewall | `/usr/local/etc/rc.syshook.d/early/00-zclone-guard` |
+| An action that a cron job in the web interface can run | `/usr/local/opnsense/service/conf/actions.d/actions_zclone.conf` |
+
+Then type `rehash` once (the root shell only finds a new command after that), and start with:
+
+```
+opn-zclone list-drives
+```
+
+```
+opn-zclone help
+```
+
+To make a bundle on a schedule, go to System > Settings > Cron in the web interface, add a job, and choose the command "opn-zclone: bundle to the store drive".
+
+Running the install line again does no harm: it changes only what is missing or out of date.
+
+On plain FreeBSD (not OPNsense) the same line installs only the command, without the boot guard and the cron action. Plain FreeBSD is untested.
+
+### Why the boot guard matters
+
+OPNsense imports every ZFS pool it finds when it starts, and mounts what is in them. With a clone plugged in, the clone's `/var/log`, `/tmp` and other folders can end up mounted over those of the running system. The guard runs early in the startup and takes such pools out again. It is part of the system, so clones made after it is installed carry it too.
+
+It is a safety net. The normal practice is still to unplug a clone drive when the run is done.
+
+## Update
+
+Nothing checks for updates or updates by itself. To see whether a newer version exists:
+
+```
+opn-zclone update --check
+```
+
+To update:
+
+```
+opn-zclone update
+```
+
+It downloads the newest release, checks that the download is whole, shows what changed since your version, and asks you to type `yes`. Until you do, nothing is changed. It will not update while another opn-zclone command is running (a clone or a bundle in progress).
+
+The version it replaces is kept. If the new one gives you trouble, go back with:
+
+```
+opn-zclone update --undo
+```
+
+Running `--undo` again goes forward to the newer version.
+
+A firewall without internet access can be updated from a file you copied onto it (for example with `scp`):
+
+```
+opn-zclone update /tmp/opn-zclone
+```
+
+About trust: releases are not signed. The checksum that `update` compares only shows that the download arrived undamaged; it does not prove who made the file. You are trusting this GitHub repository, as you do with the first install line.
+
+If you changed the cron action file yourself (for example to add `--recipient`), `install` and `update` leave your file alone and say so. To get the stock file back, remove it and run `opn-zclone install`.
+
+## Clones
+
+Set up a new clone drive. This erases it, then makes the first full copy:
+
+```
+opn-zclone register-clone
+```
+
+You pick the drive from a list and give it a name. To refresh it later, plug it in and run:
+
+```
+opn-zclone run-clone
+```
+
+Unplug the drive when it tells you to.
+
+If the clone and the system no longer have a snapshot in common, for example on a drive made by `restore-bundle`, the clone cannot be refreshed. `run-clone` then says so and offers to rebuild it from scratch. The drive is not bootable until that has finished.
+
+**When the internal drive has failed:** plug in the clone and choose it in the firmware's boot menu. The firewall runs from it as it was at the last refresh. To move to a new internal drive, install the drive, boot from the clone, and run:
+
+```
+opn-zclone make-primary
+```
+
+That copies the running clone to the new drive under the standard names. Shut down, unplug the clone, and start from the new drive.
+
+Booting from a clone has been tried on a real firewall and in a virtual machine, and it came up normally. `make-primary` has been tried in the virtual machine. Try booting from your clone once before you need it, because firmware differs.
+
+## Bundles
+
+A bundle holds the whole system as files. There is no ZFS pool on the drive, so it can stay plugged in.
+
+Format a drive as a bundle store (this erases it), then make a bundle:
+
+```
+opn-zclone init-store
+opn-zclone create-bundle
+```
+
+The store is mounted for the run and unmounted afterwards. You can also give a folder on an NFS mount or on another pool instead of using a store drive.
+
+| To do this | Run |
+|---|---|
+| List the bundles | `opn-zclone list-bundles` |
+| Keep the newest 5 of each system | `opn-zclone set-keep 5` |
+| Encrypt with a passphrase | `opn-zclone create-bundle --encrypt` |
+| Encrypt to an `age` key, for unattended runs | `opn-zclone create-bundle --recipient AGEKEY` |
+| Delete older bundles when space runs out | `opn-zclone create-bundle --auto-prune` |
+
+**An unencrypted bundle contains every secret the firewall has:** the configuration, VPN keys, certificates and password hashes. Only root can read it on the firewall, but anyone who holds the drive can. Even with encryption, the `manifest` file stays readable and shows the host name and serial numbers.
+
+### Restoring a bundle
+
+> Restoring has been tested on a real firewall, where the restored drive matched the running system. Starting from a restored drive has been tested in a virtual machine.
+
+On a running OPNsense system with `opn-zclone` installed, with the store and the new drive plugged in:
+
+```
+opn-zclone restore-bundle
+```
+
+You choose the bundle, then the drive. The checksums are verified before the drive is erased. For a bundle encrypted with a passphrase, the passphrase is asked for after that; if you mistype it, run the restore again. Each bundle also carries a copy of the script and a `README.txt` with the steps for doing it by hand.
+
+### From the cron page
+
+Add a job under **System > Settings > Cron** with the command "opn-zclone: bundle to the store drive". To try it first in the shell: `configctl zclone bundle`. It uses `--auto-prune`, which deletes the oldest bundles of this system when the store is full. The newest one is kept.
+
+### Several firewalls, one store
+
+Bundles are grouped by the system's host UUID, and pruning only touches the group of the system it runs on. That UUID can come from the board's firmware, and some boards ship with the same placeholder. If two of your systems show the same group in `list-bundles`, give one of them its own with `--group NAME` on every run.
+
+## All commands
+
+```
+opn-zclone help
+opn-zclone status
+```
+
+`help` describes every command. `status` shows the registered drives, the last runs, and whether the guard is installed.
+
+## Remove
+
+opn-zclone has no uninstall command. As root, in the shell:
+
+1. Unregister each clone drive. This removes the snapshots kept on the firewall for it, which would otherwise go on using space. The drive does not have to be plugged in:
+
+   ```
+   opn-zclone unregister-clone
+   ```
+
+2. Remove the boot guard, while the command is still there:
+
+   ```
+   opn-zclone remove-guard
+   ```
+
+3. Delete the cron job in System > Settings > Cron, if you made one.
+
+4. Remove the command and the cron action, and let the firewall's background service (configd) forget the action:
+
+   ```
+   rm /usr/local/sbin/opn-zclone /usr/local/opnsense/service/conf/actions.d/actions_zclone.conf
+   ```
+
+   ```
+   service configd restart
+   ```
+
+5. Remove the records opn-zclone keeps (the list of registered clone drives, the log, the version kept for `--undo`):
+
+   ```
+   rm -r /var/db/zclone
+   ```
+
+Your clone drives and your bundle store are not touched by any of this. A clone drive stays bootable; a bundle store keeps its bundles.
+
+## Names
+
+The script was called `zclone` before it was published, and the things it creates still are: drive labels start with `zclone-`, bundles are in `zclone-bundles`, and its records are in `/var/db/zclone`. It has no connection with other projects called zclone.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
