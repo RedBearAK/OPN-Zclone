@@ -63,6 +63,32 @@
 #                                  turn a bundle into a bootable clone drive; with a
 #                                  store (default: the mounted one) pick from a menu.
 #                                  --stock gives stock naming, like make-primary
+#   rescue [STORE|BUNDLE] [DISK] [--identity FILE]
+#                                  from OPNsense's installer image, when the firewall's
+#                                  drive died: restore a bundle onto a drive as the
+#                                  system (pool zroot, stock labels), then read it back
+#                                  and check it. Start the image, log in as root, take
+#                                  the shell (8), then:
+#                                    mount -o ro /dev/gpt/zclone-store /mnt
+#                                    sh /mnt/opn-zclone rescue
+#                                  Never offers the stick it started from, the store, the
+#                                  drive with this script, or a drive in use. create-bundle
+#                                  keeps this script (and, for an encrypted bundle, age)
+#                                  at the top of the store for it; init-store puts the
+#                                  script there too
+#
+#   make-primary, restore-bundle --stock and rescue may erase a drive that
+#   holds a system (a pool named zroot or the stock labels, such as the old
+#   internal drive) or another ZFS pool: they say what it holds (size,
+#   pool, version, when last used) and ask for the drive's name to be
+#   typed before the usual question. make-primary and restore-bundle
+#   --stock refuse while another drive holds a pool named zroot or a stock
+#   label (efiboot1 and the others of a mirror too). rescue does not
+#   refuse, since that drive may be failing built-in storage: it names
+#   each such drive before the questions and again at the end, and says
+#   that the firewall must not be started with it attached (disconnect
+#   it, or erase it, with the command it prints, or switch it off in the
+#   BIOS).
 #
 #   Bundles are grouped by system, not hostname: the FreeBSD host UUID
 #   (kern.hostuuid). FreeBSD's rc.d/hostid reads it from /etc/hostid; when
@@ -128,6 +154,32 @@
 # Version: the VERSION line below (date-based, patch number resets to 0 each day)
 #
 # --- changelog ---
+#   20261215.6  rescue restores a bundle from OPNsense's installer image
+#               onto a drive as the system (pool zroot, stock labels):
+#               it never offers or takes the stick it started from, the
+#               store's or the script's drive, a drive in use, without
+#               media or too small, checks again after the questions,
+#               tests an age key before anything is erased, works around
+#               the image's zfs receive hang (a folder at
+#               /var/run/mountd.pid while it runs), and ends with a
+#               scrub and a check of the boot partitions against the
+#               bundle. create-bundle and init-store keep the script, and
+#               the age an encrypted bundle used, at the top of the
+#               store. make-primary, restore-bundle --stock and rescue
+#               take a drive that holds a system (the old internal zroot
+#               drive) or another ZFS pool after it is described and its
+#               name typed; the drive menus mark such drives. Another
+#               drive with a pool named zroot or a stock label (of any
+#               number, as a mirror has) is refused by make-primary and
+#               restore-bundle --stock, and named by rescue, before the
+#               questions and at the end, with what to do before the
+#               firewall starts. A restored pool gets only
+#               the features in the bundle's features.txt, and a system
+#               without one of them is refused before anything is
+#               erased. restore-bundle shows how far a receive is every
+#               30 s and exports a new pool a failed run leaves imported.
+#               The bundle's README.txt describes rescue first, and its
+#               manual steps no longer hang on the installer image
 #   20261215.5  register-clone, run-clone and make-primary end with a
 #               report that compares the clone with the snapshot that was
 #               sent, row by row (datasets and their snapshot GUIDs; the
@@ -328,7 +380,7 @@
 #
 set -eu
 
-VERSION="20261215.5"
+VERSION="20261215.6"
 
 # Constants. Nothing here identifies the source; that is discovered at
 # run time by detect_source below.
@@ -352,6 +404,8 @@ AGE_HINT="OPNsense's package repository does not have it: take the freebsd build
 FETCH_TIMEOUT=30                   # seconds fetch waits for an answer
 PREVIOUS="${STATE_DIR}/opn-zclone.previous"   # the version the last update replaced
 FIRST_WITH_INSTALL="20261215.4"    # older versions have install-guard, not install
+MOUNTD_PIDFILE="/var/run/mountd.pid"   # see rescue_mountd
+AGE="age"                          # the age program; rescue may use the store's copy
 RECOMMENDED_BYTES=34359738368     # 32 GiB: gets the 8 GiB swap and years of headroom
 REGISTRY="${STATE_DIR}/registry"
 LOG="${STATE_DIR}/zclone.log"
@@ -368,6 +422,12 @@ STOCK_EFI="efiboot0"
 STOCK_BOOT="gptboot0"
 STOCK_SWAP="swap0"
 STOCK_ZFS="zfs0"
+# What may happen when a firewall starts with a second zroot drive
+# attached, as rescue says it. Seen in a VM, 15 Dec 2026: started from the
+# restored drive (USB) with the old one built in, it ran the old drive's
+# pool, ESP and swap; with the old drive on USB, it ran the restored one,
+# and gpt/zfs0 named the old drive's partition.
+OTHER_SYSTEMS_RISK="Started with it attached, the firewall may run the old drive's system instead of the restored one (in a test it did, though started from the restored drive), and the stock labels may name either drive."
 
 # Filled in by detect_source:
 POOL=""          # pool holding /
@@ -404,7 +464,7 @@ on_exit() {
 		log "FAILED (exit ${rc}) during: ${STEP}"
 		ox_failed=1
 	fi
-	rm -f "${STATE_DIR}"/.*-ok.$$ "${STATE_DIR}/.registry-new.$$" "${STATE_DIR}/.previous-new.$$" "${STATE_DIR}/.state-new.$$" "${STATE_DIR}/.facts-new.$$" 2>/dev/null || true
+	rm -f "${STATE_DIR}"/.*-ok.$$ "${STATE_DIR}/.registry-new.$$" "${STATE_DIR}/.previous-new.$$" "${STATE_DIR}/.state-new.$$" "${STATE_DIR}/.facts-new.$$" "${STATE_DIR}/.compat.$$" 2>/dev/null || true
 	# verify_copy: its work folder, and a scrub it started (an export
 	# would only pause it, and the next import would carry it on).
 	# The source snapshot mounted under it is unmounted first; while it
@@ -421,6 +481,11 @@ on_exit() {
 	[ -z "${INSTALL_TMP:-}" ] || rm -f "${INSTALL_TMP}"
 	[ -z "${ACTION_TMP:-}" ] || rm -f "${ACTION_TMP}"
 	case "${WORK_DIR:-}" in */opn-zclone-work.*) rm -rf "${WORK_DIR}" ;; esac
+	# restore: the status lines of a receive; system_text: the boot
+	# dataset of a drive's pool, mounted read-only to read its version
+	# (the pool itself is exported below as IMPORTED_POOL).
+	[ -z "${RECV_STATUS_PID:-}" ] || kill "${RECV_STATUS_PID}" 2>/dev/null || true
+	[ -z "${LOOK_MNT:-}" ] || umount "${LOOK_MNT}" 2>/dev/null || true
 	# A clone pool this run imported or created is exported again, which
 	# also unmounts its datasets. It is never one imported at boot (the
 	# commands that import refuse to start while a clone pool is imported)
@@ -447,6 +512,8 @@ on_exit() {
 		fi
 	fi
 	store_release
+	# rescue: the folder put in place of mountd's pid file goes again.
+	[ "${MOUNTD_MADE:-0}" -eq 0 ] || rmdir "${MOUNTD_PIDFILE}" 2>/dev/null || true
 }
 trap on_exit EXIT
 
@@ -799,7 +866,9 @@ disk_removable() {
 	printf '%s\n' "${r:--}"
 }
 
-# Classification of a disk: SOURCE, REGISTERED:<label>, STALE:<label>, FOREIGN:<label>, BLANK
+# Classification of a disk: SOURCE, STORE, REGISTERED:<label>, STALE:<label>,
+# FOREIGN:<label>, SYSTEM:<pool zroot or stock label> (holds_system),
+# POOL:<another pool's name>, BLANK
 disk_class() {
 	d="$1"
 	is_source_disk "$d" && { printf 'SOURCE\n'; return 0; }
@@ -812,7 +881,11 @@ disk_class() {
 			else
 				printf 'FOREIGN:%s\n' "$lbl"
 			fi ;;
-		*) printf 'BLANK\n' ;;
+		*)
+			if holds_system "$d"; then
+				dc_name="$(printf '%s\n' "${SYS_POOL:-${SYS_STOCK}}" | awk '{ print $1 }')"
+				if [ -z "${SYS_STOCK}" ] && [ "$dc_name" != "${STOCK_POOL}" ]; then printf 'POOL:%s\n' "$dc_name"; else printf 'SYSTEM:%s\n' "$dc_name"; fi
+			else printf 'BLANK\n'; fi ;;
 	esac
 }
 
@@ -827,6 +900,8 @@ disk_summary() {
 		REGISTERED:*) note="registered clone ${cls#*:}" ;;
 		STALE:*) note="label ${cls#*:} but rawuuid does not match registry" ;;
 		FOREIGN:*) note="label ${cls#*:} not in registry" ;;
+		SYSTEM:*) note="holds a system (${cls#*:})" ;;
+		POOL:*) note="holds a ZFS pool (${cls#*:})" ;;
 		*) note="not a clone" ;;
 	esac
 	printf '%-6s %10s  %4s-byte sectors  %-9s  %-24s %s' "$d" "$(human_bytes "$2")" "$1" "$(disk_removable "$d")" "$(disk_descr "$d")" "$note"
@@ -998,21 +1073,45 @@ warn_if_no_hook() {
 }
 
 # A target must not belong to any imported pool or have anything mounted.
-# A partition of disk $1 is mounted, by device name or by any GPT label.
+# A partition of disk $1 is mounted, by device name, by any GPT label, or
+# by any other name a mounted /dev device traces to $1 by (msdosfs/X,
+# ufs/X, diskid/...). Mounts that are not devices (tmpfs, devfs, NFS,
+# unionfs, ZFS datasets) and memory and FUSE devices are not drives. A
+# device that cannot be traced to a disk may be on $1: that counts as
+# mounted, and DHM_UNTRACED names it.
 disk_has_mounts() {
+	DHM_UNTRACED=""
 	mount | awk '{ print $1 }' | grep -qE "^/dev/$1((p|s)[0-9]+[a-h]?)?(\.eli)?\$" && return 0
 	for l in $(gpart show -l "$1" 2>/dev/null | awk '$3 ~ /^[0-9]+$/ { print $4 }'); do
 		[ "$l" = "(null)" ] && continue
 		mount | grep -q "^/dev/gpt/${l} " && return 0
 	done
+	for dhm_dev in $(mount | awk '$1 ~ /^\/dev\// { print $1 }'); do
+		case "${dhm_dev#/dev/}" in md[0-9]*|fuse*) continue ;; esac
+		if dhm_disk="$(member_disk "$dhm_dev" 2>/dev/null)"; then
+			[ "$dhm_disk" != "$1" ] || return 0
+		else
+			DHM_UNTRACED="${dhm_dev}"
+			return 0
+		fi
+	done
 	return 1
+}
+
+# Why disk_has_mounts said yes, as the end of a sentence.
+mounts_text() {
+	if [ -n "${DHM_UNTRACED:-}" ]; then
+		printf "something mounted ('%s') cannot be traced to a drive, so it may be on it\n" "${DHM_UNTRACED}"
+	else
+		printf 'something on it is mounted\n'
+	fi
 }
 
 assert_not_in_use() {
 	[ "$(part_label "$1" 1)" = "${STORE_LABEL}" ] && die "$1 is an opn-zclone bundle store; 'opn-zclone wipe-store $1' erases it for reuse"
 	need_pool_disks
 	printf '%s\n' "${POOL_DISKS}" | grep -qxF -- "$1" && die "$1 is a member of an imported pool; refusing"
-	disk_has_mounts "$1" && die "$1 has mounted filesystems; unmount them first"
+	if disk_has_mounts "$1"; then die "$1 cannot be used: $(mounts_text); unmount it first"; fi
 	return 0
 }
 
@@ -1030,14 +1129,22 @@ need_bytes_for() {
 # Arguments: disk [alloc_bytes [source_sector_size]]; defaults come from the
 # running system. A bundle restore passes the manifest's values instead.
 assert_geometry_ok() {
+	ag_problem="$(geometry_problem "$@")"
+	[ -z "$ag_problem" ] || die "$ag_problem"
+}
+
+# What makes disk $1 unfit, on one line, or nothing; arguments as for
+# assert_geometry_ok. Prints only; called in $(...).
+geometry_problem() {
 	ag_disk="$1"; alloc="${2:-}"; ssec="${3:-}"
 	if [ -z "$ssec" ]; then set -- $(disk_geometry "${SRC_DISK}"); ssec="$1"; fi
 	[ -n "$alloc" ] || alloc="$(zpool list -Hp -o allocated "${POOL}")"
 	set -- $(disk_geometry "$ag_disk")
-	[ "$ssec" -eq "$1" ] || die "sector size differs: source=${ssec} target=$1 (the copied EFI partition needs the same sector size)"
-	[ "$2" -ge "${MIN_TARGET_BYTES}" ] || die "target ($(human_bytes "$2")) is below the $(human_bytes "${MIN_TARGET_BYTES}") minimum"
+	[ "$ssec" -eq "$1" ] || { printf '%s\n' "sector size differs: source=${ssec} target=$1 (the copied EFI partition needs the same sector size)"; return 0; }
+	[ "$2" -ge "${MIN_TARGET_BYTES}" ] || { printf '%s\n' "target ($(human_bytes "$2")) is below the $(human_bytes "${MIN_TARGET_BYTES}") minimum"; return 0; }
 	need="$(need_bytes_for "$alloc" "$1" "$2")"
-	[ "$2" -ge "$need" ] || die "target ($(human_bytes "$2")) is too small: copying the $(human_bytes "$alloc") in use needs a drive of at least $(human_bytes "$need") (30% headroom, plus the boot and swap partitions)"
+	[ "$2" -ge "$need" ] || printf '%s\n' "target ($(human_bytes "$2")) is too small: copying the $(human_bytes "$alloc") in use needs a drive of at least $(human_bytes "$need") (30% headroom, plus the boot and swap partitions)"
+	return 0
 }
 
 confirm_exact() {
@@ -1092,15 +1199,180 @@ drive_recheck() {
 	fi
 }
 
-# Refuses when any attached disk carries a stock label (make-primary and
-# restore-bundle --stock would add a second gpt/swap0 and so on).
+# Refuses when a disk other than the target $1 holds a pool named zroot
+# or carries a stock label (other_systems), or zpool import sees a pool
+# named zroot that is not the one on $1 (make-primary and restore-bundle
+# --stock would add a second gpt/swap0, a second zroot, and so on; the
+# other half of an old zroot mirror is such a disk too). The target itself
+# may hold the old system: confirm_erase asks twice before it is erased.
 refuse_stock_labels() {
-	for n in $(disk_list); do
-		for l in "${STOCK_EFI}" "${STOCK_BOOT}" "${STOCK_SWAP}" "${STOCK_ZFS}"; do
-			gpart show -l "$n" 2>/dev/null | awk '{ print $4 }' | grep -qx "$l" && die "${n} carries stock label ${l}; remove or wipe that disk first (an old ${STOCK_POOL} drive?)"
-		done
+	other_systems "$1"
+	if [ -n "${OTHER_SYSTEMS}" ]; then
+		set -- "$1" $(printf '%s\n' "${OTHER_SYSTEMS}" | head -n 1)
+		[ "$3" = "-" ] || die "$2 carries stock label $3; remove or wipe that disk first (an old ${STOCK_POOL} drive?)"
+		die "$2 holds a pool named ${STOCK_POOL}; remove or wipe that disk first (an old ${STOCK_POOL} drive, or the other half of its mirror?)"
+	fi
+	sl_mine="$(disk_pool "$1" | awk -v p="${STOCK_POOL}" '$1 == p { print $2 }')"
+	for sl_id in $(zpool import 2>/dev/null | awk -v p="${STOCK_POOL}" '$1 == "pool:" { n = $2 } $1 == "id:" && n == p { print $2 }'); do
+		[ "$sl_id" = "$sl_mine" ] || die "zpool import sees a pool named ${STOCK_POOL} (id ${sl_id}) that is not on $1; remove that disk first"
 	done
 	return 0
+}
+
+# The first stock label on disk $1, with any number (efiboot1 and so on:
+# bsdinstall numbers the drives of a mirror), or nothing.
+stock_label() {
+	gpart show -l "$1" 2>/dev/null | awk -v a="${STOCK_EFI}" -v b="${STOCK_BOOT}" -v c="${STOCK_SWAP}" -v z="${STOCK_ZFS}" '
+		BEGIN { n = split(a " " b " " c " " z, w, " "); for (i = 1; i <= n; i++) sub(/[0-9]+$/, "", w[i]) }
+		$3 ~ /^[0-9]+$/ { for (i = 1; i <= n; i++) if ($4 ~ ("^" w[i] "[0-9]+$")) { print $4; exit } }'
+}
+
+# OTHER_SYSTEMS: the disks other than $1, and other than those listed in
+# RESCUE_KEEP, that hold a pool named zroot or carry a stock label, one
+# "DISK STOCK_LABEL_OR_- [POOL_GUID PROVIDER | -]" line each, or nothing. Started
+# with such a disk attached, a restored or new zroot drive is not the
+# only zroot: two pools of one name and two of each stock label.
+other_systems() {
+	OTHER_SYSTEMS=""
+	for os_d in $(disk_list); do
+		[ "$os_d" != "$1" ] || continue
+		if printf '%s\n' "${RESCUE_KEEP:-}" | awk -F'\t' -v d="$os_d" '$1 == d { f = 1 } END { exit !f }'; then continue; fi
+		os_label="$(stock_label "$os_d")"
+		os_pool="$(disk_pool "$os_d" | awk -v p="${STOCK_POOL}" '$1 == p { print $2, $3 }')"
+		[ -n "$os_label" ] || [ -n "$os_pool" ] || continue
+		OTHER_SYSTEMS="${OTHER_SYSTEMS}${os_d} ${os_label:--} ${os_pool:--}
+"
+	done
+}
+
+# For rescue: the drives other_systems found, one line each, indented by
+# $1 (default two spaces), or with $1 = erase the command that erases
+# each (its pool's label, then its partition table). Prints nothing when
+# there are none.
+other_systems_text() {
+	[ -n "${OTHER_SYSTEMS}" ] || return 0
+	printf '%s\n' "${OTHER_SYSTEMS}" | while read -r ot_d ot_label ot_guid ot_prov; do
+		[ -n "$ot_d" ] || continue
+		if [ "${1:-}" = erase ]; then
+			if [ "$ot_guid" = "-" ]; then msg "      gpart destroy -F ${ot_d}"
+			elif [ "$ot_prov" = "$ot_d" ]; then msg "      zpool labelclear -f /dev/${ot_d}"
+			else msg "      zpool labelclear -f /dev/${ot_prov}; gpart destroy -F ${ot_d}"; fi
+			continue
+		fi
+		ot_what=""
+		[ "$ot_guid" = "-" ] || ot_what="a pool named ${STOCK_POOL}"
+		[ "$ot_label" = "-" ] || ot_what="${ot_what:+${ot_what} and }stock labels (${ot_label} and others)"
+		msg "${1:-  }${ot_d}: $(human_bytes "$(disk_geometry "$ot_d" | awk '{ print $2 }')"), ${ot_what}"
+	done
+}
+
+# The ZFS pool on disk $1 as "NAME GUID PROVIDER", from the label of its
+# first freebsd-zfs partition that has one (or of the whole disk, when it
+# has no partition table); nothing when there is none. zdb -l only reads.
+disk_pool() {
+	if gpart show "$1" >/dev/null 2>&1; then
+		dp_provs="$(gpart show "$1" 2>/dev/null | awk -v d="$1" '$4 == "freebsd-zfs" { print d "p" $3 }')"
+	else
+		dp_provs="$1"
+	fi
+	for dp_p in $dp_provs; do
+		dp_out="$(zdb -l "/dev/${dp_p}" 2>/dev/null | tr -d "'" | awk '
+			$1 == "name:" && n == "" { n = $2 }
+			$1 == "pool_guid:" && g == "" { g = $2 }
+			END { if (n != "" && g != "") print n, g }')" || dp_out=""
+		if [ -n "$dp_out" ]; then printf '%s %s\n' "$dp_out" "$dp_p"; return 0; fi
+	done
+	return 0
+}
+
+# Does disk $1 hold a system: a ZFS pool, or the stock labels? Sets
+# SYS_POOL (disk_pool's line) and SYS_STOCK (a stock label), either empty.
+holds_system() {
+	SYS_POOL="$(disk_pool "$1")"
+	SYS_STOCK="$(stock_label "$1")"
+	[ -n "${SYS_POOL}" ] || [ -n "${SYS_STOCK}" ]
+}
+
+# PV_VER: the version of the system on pool $2 (GUID $1): OPNsense's from
+# usr/local/opnsense/version/core, else FreeBSD's from bin/freebsd-version,
+# in its boot dataset; empty (and return 1) when it cannot be read. The
+# pool is imported read-only (with -f: a drive whose system died was never
+# exported) with nothing mounted, the boot dataset mounted read-only and
+# the pool exported again, so nothing on the drive changes. It records
+# what it imported and mounted for on_exit, which undoes what a stop
+# leaves, so it must run in the main shell, never in $(...).
+pool_version() {
+	PV_VER=""
+	LOOK_DIR="${ALTROOT}-look"
+	mkdir -p "${LOOK_DIR}" 2>/dev/null || return 1
+	# Recorded before each step, so that a stop during it is undone too;
+	# a pool of that name imported already is not this run's to export.
+	! zpool list -H -o name "$2" >/dev/null 2>&1 || return 1
+	IMPORTED_POOL="$2"
+	zpool import -o readonly=on -N -f -R "${LOOK_DIR}" "$1" >/dev/null 2>&1 || { IMPORTED_POOL=""; return 1; }
+	pv_bfs="$(zpool get -H -o value bootfs "$2" 2>/dev/null)" || pv_bfs=""
+	pv_ver=""
+	case "$pv_bfs" in
+		''|-) ;;
+		*)
+			mkdir -p "${LOOK_DIR}/root" 2>/dev/null || true
+			LOOK_MNT="${LOOK_DIR}/root"
+			if mount -t zfs -o ro "$pv_bfs" "${LOOK_DIR}/root" 2>/dev/null; then
+				pv_ver="$(sed -n 's/^[[:space:]]*"CORE_VERSION":[[:space:]]*"\([^"]*\)".*/OPNsense \1/p' "${LOOK_MNT}/usr/local/opnsense/version/core" 2>/dev/null | head -n 1)" || pv_ver=""
+				[ -n "$pv_ver" ] || pv_ver="$(sed -n 's/^USERLAND_VERSION="\(.*\)"$/FreeBSD \1/p' "${LOOK_MNT}/bin/freebsd-version" 2>/dev/null | head -n 1)" || pv_ver=""
+				umount "${LOOK_MNT}" 2>/dev/null && LOOK_MNT=""
+			else
+				LOOK_MNT=""
+			fi ;;
+	esac
+	if zpool export "$2" >/dev/null 2>&1; then
+		IMPORTED_POOL=""
+	else
+		die "cannot export pool $2 again after reading its version; nothing was changed. 'zpool export $2' undoes the read-only import"
+	fi
+	PV_VER="$pv_ver"
+	[ -n "$pv_ver" ]
+}
+
+# What disk $1 holds, for the question before it is erased: its size, the
+# pool and its system's version, and when the pool was last written (the
+# newest uberblock zdb -lu shows), each "could not be read" where so.
+# Call after holds_system.
+system_text() {
+	set -- "$1" $(disk_geometry "$1")
+	st_pool="none found"; st_ver="could not be read"; st_when="could not be read"
+	if [ -n "${SYS_POOL}" ]; then
+		set -- $1 $2 $3 ${SYS_POOL}
+		st_pool="pool '$4'"
+		st_ts="$(zdb -lu "/dev/$6" 2>/dev/null | awk '$1 == "timestamp" && $3 ~ /^[0-9]+$/ && $3 + 0 > t + 0 { t = $3 } END { if (t != "") print t }')" || st_ts=""
+		[ -z "$st_ts" ] || st_when="$(date -r "$st_ts" '+%Y-%m-%d %H:%M %Z' 2>/dev/null)" || st_when="could not be read"
+		[ -n "$st_when" ] || st_when="could not be read"
+		pool_version "$5" "$4" || true
+		st_ver="${PV_VER:-could not be read}"
+	fi
+	if [ -z "${SYS_STOCK}" ] && [ "${4:-}" != "${STOCK_POOL}" ]; then
+		msg "$1 HOLDS A ZFS POOL ($4), which is lost when the drive is erased:"
+	else
+		msg "$1 HOLDS A SYSTEM, which is lost when the drive is erased:"
+	fi
+	msg "  drive:      $(human_bytes "${3:-0}")${SYS_STOCK:+, stock labels (${SYS_STOCK} and others)}"
+	msg "  pool:       ${st_pool}"
+	msg "  version:    ${st_ver}"
+	msg "  last used:  ${st_when}"
+}
+
+# The questions before disk $1 is erased. When it holds a system (a ZFS
+# pool or the stock labels), what it holds and then the drive's name
+# typed back; then, for every drive, text $3 and the word $2 typed back.
+# No option skips either question.
+confirm_erase() {
+	if holds_system "$1"; then
+		system_text "$1"
+		msg "To erase it anyway, type the drive's name first."
+		confirm_exact "$1"
+	fi
+	msg "$3"
+	confirm_exact "$2"
 }
 
 # Sets BFS to the clone's bootfs dataset name. Argument: clone pool name.
@@ -1612,14 +1884,7 @@ print_report() {
 		pr_text="${pr_text} Do not rely on this clone."
 	fi
 	printf '\n'
-	# Wrapped at 78 columns, counted without the color codes.
-	printf '%s\n' "$pr_text" | awk -v word="$pr_word" -v c="$pr_color" -v o="$pr_off" '{
-		n = split($0, w, " "); line = "  " c word o " "; len = 2 + length(word) + 1
-		for (i = 1; i <= n; i++) {
-			if (len + 1 + length(w[i]) > 78) { print line; line = "   "; len = 3 }
-			line = line " " w[i]; len += 1 + length(w[i])
-		}
-		print line }'
+	verdict_line "$pr_word" "$pr_color" "$pr_text"
 	[ -z "${VF_FILES_NOTE:-}" ] || msg "  ${VF_FILES_NOTE}"
 	if [ -s "${VF_DIR}/source.files" ] && [ -s "${VF_DIR}/clone.files" ] && ! cmp -s "${VF_DIR}/source.files" "${VF_DIR}/clone.files"; then
 		awk 'function name(l,  p, i) { p = l; for (i = 1; i <= 5; i++) sub(/^[^ ]+ /, "", p); return p }
@@ -1639,6 +1904,21 @@ print_report() {
 			msg "    $(fit_text "${pr_path#./}" 50)  ${pr_how}"
 		done
 	fi
+}
+
+# The verdict of a check: word $1 (MATCH, DIFFERENT, FAILED) in the
+# terminal color code $2 (none when empty), then text $3, wrapped at 78
+# columns counted without the color codes.
+verdict_line() {
+	vl_off=""
+	[ -z "$2" ] || vl_off="$(printf '\033[0m')"
+	printf '%s\n' "$3" | awk -v word="$1" -v c="$2" -v o="$vl_off" '{
+		n = split($0, w, " "); line = "  " c word o " "; len = 2 + length(word) + 1
+		for (i = 1; i <= n; i++) {
+			if (len + 1 + length(w[i]) > 78) { print line; line = "   "; len = 3 }
+			line = line " " w[i]; len += 1 + length(w[i])
+		}
+		print line }'
 }
 
 # Compares the clone pool $2 on disk $1 (GUID $3) with the source's
@@ -2177,14 +2457,13 @@ cmd_primary() {
 	assert_source_ok
 	warn_if_no_hook
 	[ "${POOL}" != "${STOCK_POOL}" ] || die "already booted from ${STOCK_POOL}; 'make-primary' is for use while booted from a clone"
-	refuse_stock_labels
-	zpool import 2>/dev/null | grep -q "pool: ${STOCK_POOL}\$" && die "an exported pool named ${STOCK_POOL} is visible; remove that disk first"
 
 	if [ $# -eq 1 ]; then d="$1"; else choose_register_disk; d="${PICK}"; fi
 	disk_exists "$d" || die "no such disk: $d"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
 	assert_not_in_use "$d"
 	assert_geometry_ok "$d"
+	refuse_stock_labels "$d"
 
 	show_drive "$d"
 	existing="$(part_label "$d" 4)"
@@ -2193,15 +2472,14 @@ cmd_primary() {
 			registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; unregister it first"
 			msg "Note: ${d} carries label ${existing}, which is no longer registered; it will be overwritten." ;;
 	esac
-	msg "PRIMARY will DESTROY everything on ${d} and make it a stock-named copy of the running system:"
-	msg "  pool ${STOCK_POOL}, labels ${STOCK_EFI}/${STOCK_BOOT}/${STOCK_SWAP}/${STOCK_ZFS}, fstab on gpt/${STOCK_EFI} and gpt/${STOCK_SWAP}."
-	msg "It is not registered as a clone; boot from it afterwards and it is the new source."
-	confirm_exact "${STOCK_POOL}"
+	confirm_erase "$d" "${STOCK_POOL}" "PRIMARY will DESTROY everything on ${d} and make it a stock-named copy of the running system:
+  pool ${STOCK_POOL}, labels ${STOCK_EFI}/${STOCK_BOOT}/${STOCK_SWAP}/${STOCK_ZFS}, fstab on gpt/${STOCK_EFI} and gpt/${STOCK_SWAP}.
+It is not registered as a clone; boot from it afterwards and it is the new source."
 	drive_recheck "$d"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
 	assert_not_in_use "$d"
 	assert_geometry_ok "$d"
-	refuse_stock_labels
+	refuse_stock_labels "$d"
 
 	started="$(date '+%Y-%m-%d %H:%M:%S')"
 	t0="$(date +%s)"
@@ -2753,6 +3031,9 @@ cmd_bundle() {
 	msg "Removing one-shot snapshot @${snap}"
 	zfs destroy -r "${POOL}@${snap}"
 	ONESHOT_SNAP=""
+	step "put what rescue needs at the top of the store"
+	if [ "$enc" = none ]; then sp_age_arg=""; else sp_age_arg=age; fi
+	store_put_rescue "$(dirname "${STOREDIR}")" ${sp_age_arg} || warn "could not bring the copies for 'rescue' at the top of the store up to date"
 
 	t1="$(date +%s)"
 	log "bundle complete: ${b} stream=$(human_bytes "$streambytes") elapsed=$((t1 - t0))s"
@@ -2771,6 +3052,43 @@ cmd_bundle() {
 		warn "auto-prune removed ${pruned_for_space} older bundle(s) of this system to make room"
 	fi
 	store_release
+}
+
+# Puts what rescue needs at the top of the store $1, beside zclone-bundles:
+# this script as 'opn-zclone', unless the one there is newer, and when $2
+# names an age program (the one an encrypted bundle was written with) a
+# copy of it as 'age', with its sha256 in 'age.sha256', which rescue
+# checks before it uses it. Each is written whole under a temporary name
+# and renamed. They are plain files outside zclone-bundles, where no
+# bundle listing, check or pruning looks. A failure is a warning only:
+# the bundle itself is complete.
+store_put_rescue() {
+	sp_top="$1"
+	if [ -f "$0" ]; then
+		sp_have="$(file_version "${sp_top}/opn-zclone")" || sp_have=""
+		if [ -n "$sp_have" ] && [ "$(version_cmp "$sp_have" "${VERSION}")" -gt 0 ]; then
+			msg "The store's opn-zclone is ${sp_have}, newer than this one (${VERSION}); left as it is."
+		elif [ "$(sha256 -q "$0" 2>/dev/null)" != "$(sha256 -q "${sp_top}/opn-zclone" 2>/dev/null)" ]; then
+			if cp "$0" "${sp_top}/.opn-zclone.new.$$" && chmod 0755 "${sp_top}/.opn-zclone.new.$$" && mv -f "${sp_top}/.opn-zclone.new.$$" "${sp_top}/opn-zclone"; then
+				msg "opn-zclone ${VERSION} is at the top of the store, for 'rescue' from OPNsense's installer image."
+			else
+				rm -f "${sp_top}/.opn-zclone.new.$$"
+				warn "could not put opn-zclone at the top of the store ('${sp_top}'); rescue needs a copy there or on another stick"
+			fi
+		fi
+	fi
+	[ -n "${2:-}" ] || return 0
+	sp_age="$(command -v "$2")" || return 0
+	sp_sum="$(sha256 -q "$sp_age" 2>/dev/null)" || sp_sum=""
+	[ -n "$sp_sum" ] || { warn "could not read the checksum of '${sp_age}'; age was not put at the top of the store"; return 0; }
+	[ "$(sha256 -q "${sp_top}/age" 2>/dev/null)" != "$sp_sum" ] || [ "$(awk '{ print $1; exit }' "${sp_top}/age.sha256" 2>/dev/null)" != "$sp_sum" ] || return 0
+	if cp "$sp_age" "${sp_top}/.age.new.$$" && chmod 0755 "${sp_top}/.age.new.$$" && printf '%s  age\n' "$sp_sum" > "${sp_top}/.age.sha256.new.$$" \
+		&& mv -f "${sp_top}/.age.new.$$" "${sp_top}/age" && mv -f "${sp_top}/.age.sha256.new.$$" "${sp_top}/age.sha256"; then
+		msg "age is at the top of the store with its checksum, for 'rescue' on a system without it."
+	else
+		rm -f "${sp_top}/.age.new.$$" "${sp_top}/.age.sha256.new.$$"
+		warn "could not put age at the top of the store ('${sp_top}'); rescue of this bundle then needs age from elsewhere"
+	fi
 }
 
 # Make sure STOREDIR has room for a bundle of about EST bytes. If not,
@@ -2880,8 +3198,30 @@ hashes). Encryption: ${enc}. Everything else here is boot plumbing.
 Drive needed to restore: at least $(human_bytes "$minb"); $(human_bytes "$recb") or more
 is recommended for a permanent drive (gets the full 8 GiB swap).
 
-Restore on an OPNsense/FreeBSD system with this bundle's 'opn-zclone' copied
-to /usr/local/sbin (or run from here with 'sh ./opn-zclone'):
+A firewall whose drive died, with only this store and an OPNsense
+installer stick (an image of the same release or newer): start the
+installer image, log in as root (password opnsense), choose 8 (shell),
+then:
+
+  mount -o ro /dev/gpt/zclone-store /mnt
+  sh /mnt/opn-zclone rescue
+
+It lists the bundles and the drives it may use (never the stick it
+started from, the store, or a drive in use), asks before erasing (twice
+when the drive holds a system), restores the bundle as pool zroot with
+the labels of a fresh install, reads it all back and checks the boot
+partitions. Then shut down, remove the stick and the store, and start.
+When another drive still holds a pool named zroot or the stock labels
+(the old drive, if it is not the one restored onto), rescue names it:
+the firewall must not be started with it attached, since it may then run
+the old system. Disconnect it, or, if it is built in, erase it with the
+command rescue prints at the end, before shutting down, or switch it off
+in the BIOS.
+An encrypted bundle needs age: rescue uses the copy create-bundle keeps
+at the top of the store, or one on PATH, and --identity FILE for a key.
+
+On a running OPNsense/FreeBSD system with this bundle's 'opn-zclone'
+copied to /usr/local/sbin (or run from here with 'sh ./opn-zclone'):
 
   opn-zclone restore-bundle <this directory> [daN]
 
@@ -2892,13 +3232,18 @@ on its own. With --stock the pool is named zroot with stock labels, which
 is only allowed while the running system is not itself zroot.
 
 Manual restore on any FreeBSD with ZFS (ESP and boot sizes in sectors
-from manifest; the swap size in bytes, which gpart turns into sectors):
+from manifest; the swap size in bytes, which gpart turns into sectors).
+On OPNsense's installer image, first 'mkdir /var/run/mountd.pid' (else
+zfs receive waits for ever there) and use /tmp/x, not /mnt/x, which is
+read-only; an old pool there is imported with 'zpool import -f'.
   gpart create -s gpt daN
   gpart add -t efi -a 1m -s <esp_sectors> -l NAME-efi daN
   gpart add -t freebsd-boot -a 4k -s <boot_sectors> -l NAME-boot daN
   gpart add -t freebsd-swap -a 1m -s 8G -l NAME-swap daN      (2G on a drive under 32 GiB)
   gpart add -t freebsd-zfs -a 1m -l NAME daN
-  zpool create -f -o ashift=<ashift> -m none -R /mnt/x NAME /dev/daNp4
+  awk -F'\t' '\$2 != "disabled" { sub(/^feature@/, "", \$1); print \$1 }' features.txt > /tmp/features
+  zpool create -f -o ashift=<ashift> -o compatibility=/tmp/features -m none -R /mnt/x NAME /dev/daNp4
+  zpool set compatibility=off NAME
   [age -d ${sf} |] zfs receive -udF NAME        (or < ${sf} when plain)
   zpool set bootfs=NAME/ROOT/default NAME
   zfs mount NAME/ROOT/default; edit /mnt/x/etc/fstab: <efi_ref> -> /dev/gpt/NAME-efi,
@@ -2966,6 +3311,153 @@ choose_bundle() {
 	return 0
 }
 
+# The bundle a restore uses: $1 when it is one, else one chosen from the
+# store $1 (resolve_store: empty is the mounted store). Sets BUNDLE.
+restore_pick_bundle() {
+	rpb_src="${1%/}"
+	if [ -n "$rpb_src" ] && is_bundle "$rpb_src"; then
+		BUNDLE="$rpb_src"
+	else
+		resolve_store "$rpb_src"
+		[ -d "${STOREDIR}" ] || die "${rpb_src:-${STORE_MNT}} is neither a bundle nor a store with a ${BUNDLE_SUBDIR} directory"
+		choose_bundle
+	fi
+}
+
+# Reads bundle $1's manifest into b, sf, enc, m_* , ESP_SECTORS,
+# BOOT_SECTORS and ashift, refuses what cannot be restored here (format,
+# age missing, a recipient bundle without --identity $2), and says what
+# the bundle is.
+bundle_load() {
+	b="$1"
+	[ "$(manifest_get "$b" bundle_format)" = "${BUNDLE_FORMAT}" ] || die "bundle format $(manifest_get "$b" bundle_format) is not supported by this opn-zclone (${BUNDLE_FORMAT})"
+	sf="$(manifest_get "$b" stream_file)"
+	enc="$(manifest_get "$b" stream_encryption)"
+	if [ "$enc" != none ]; then
+		command -v "${AGE}" >/dev/null 2>&1 || die "the stream is encrypted with age, which is not installed; ${AGE_HINT}"
+		[ "$enc" = age-recipient ] && [ -z "$2" ] && die "stream was encrypted to a recipient key; pass --identity FILE"
+	fi
+	m_pool="$(manifest_get "$b" source_pool)"
+	m_alloc="$(manifest_get "$b" source_allocated_bytes)"
+	m_sec="$(manifest_get "$b" source_sector_size)"
+	m_bootfs="$(manifest_get "$b" source_bootfs)"
+	m_efiref="$(manifest_get "$b" efi_ref)"
+	m_swapref="$(manifest_get "$b" swap_ref)"
+	m_snap="$(manifest_get "$b" snapshot)"
+	ESP_SECTORS="$(manifest_get "$b" esp_sectors)"
+	BOOT_SECTORS="$(manifest_get "$b" boot_sectors)"
+	ashift="$(manifest_get "$b" ashift)"
+	[ "$ashift" != "0" ] && [ -n "$ashift" ] || ashift=12
+	msg "Bundle: $(bundle_summary "$b")"
+	msg "  from ${m_pool} on $(manifest_get "$b" source_disk) of host $(manifest_get "$b" hostname), made $(manifest_get "$b" created)"
+}
+
+# The new pool gets the features of the bundle's pool and no others, so
+# the boot loader in its esp.img can read it, through a compatibility file
+# (zpool-features(7)) made from features.txt; a feature this system's ZFS
+# does not have is refused here, before anything is changed. Sets
+# COMPAT_FILE, empty for a bundle without features.txt (the pool then
+# gets every feature this system has, as before 20261215.6).
+bundle_features() {
+	COMPAT_FILE=""
+	if [ ! -f "$1/features.txt" ]; then
+		msg "Note: the bundle has no features.txt; the pool gets every feature this system's ZFS has."
+		return 0
+	fi
+	mkdir -p "${STATE_DIR}"
+	COMPAT_FILE="${STATE_DIR}/.compat.$$"
+	awk -F'\t' '$1 ~ /^feature@/ && $2 != "disabled" { sub(/^feature@/, "", $1); print $1 }' "$1/features.txt" > "${COMPAT_FILE}"
+	bf_have="$(zpool upgrade -v 2>/dev/null | awk '/^---/ { on = 1; next } on && /^[a-z]/ { print $1 }')" || bf_have=""
+	[ -n "$bf_have" ] || die "cannot read the pool features this system's ZFS has ('zpool upgrade -v'); nothing was changed"
+	bf_missing="$(printf '%s\n' "$bf_have" | awk 'NR == FNR { have[$1] = 1; next } !($1 in have) { printf "%s ", $1 }' - "${COMPAT_FILE}")"
+	[ -z "$bf_missing" ] || die "the bundle's pool uses ZFS features this system does not have: ${bf_missing% }; nothing was changed. Use an OPNsense installer image (or a system) at least as new as the one that made the bundle"
+}
+
+# Partitions disk $1 with labels $3 to $6, makes pool $2 on it and
+# receives bundle b's stream into it, sets the boot dataset (BFS), fixes
+# up its fstab and loader.conf, writes the ESP and boot code from the
+# bundle and removes the bundle's snapshot. The pool stays imported
+# (IMPORTED_POOL, exported by on_exit on a stop). Sets UUID (partition 4's
+# rawuuid) and GUID. Needs bundle_load and bundle_features first.
+restore_write() {
+	step "partition $1"
+	partition_target "$1" "$3" "$4" "$5" "$6"
+	UUID="$(part_rawuuid "$1" 4)"
+
+	step "create pool $2 on $1p4"
+	mkdir -p "${ALTROOT}"
+	if zpool list -H -o name "$2" >/dev/null 2>&1; then
+		die "a pool named $2 is already imported on this system; $1 was partitioned, but no pool was made on it. 'zpool export $2' releases it"
+	fi
+	IMPORTED_POOL="$2"
+	zpool create -f -o ashift="$ashift" ${COMPAT_FILE:+-o compatibility="${COMPAT_FILE}"} -m none -R "${ALTROOT}" "$2" "/dev/$1p4"
+	[ -z "${COMPAT_FILE}" ] || zpool set compatibility=off "$2"
+	GUID="$(zpool get -H -o value guid "$2")"
+
+	step "receive stream into $2"
+	# age -d and zfs receive each record success in a flag file, because
+	# the pipeline's status is only the receiver's.
+	ageok="${STATE_DIR}/.restore-age-ok.$$"
+	recvok="${STATE_DIR}/.restore-recv-ok.$$"
+	mkdir -p "${STATE_DIR}"
+	rm -f "$ageok" "$recvok"
+	rw_bytes="$(manifest_get "$b" stream_bytes)"
+	msg "Receiving the $(human_bytes "${rw_bytes:-0}") stream into $2 on $1; a line every 30 s says how far it is."
+	receive_status "$2" "$1" &
+	RECV_STATUS_PID=$!
+	case "$enc" in
+		none) : > "$ageok"
+			if zfs receive -udF "$2" < "$b/$sf"; then : > "$recvok"; fi ;;
+		age-passphrase) msg "age will ask for the bundle's passphrase"
+			{ if "${AGE}" -d "$b/$sf"; then : > "$ageok"; fi; } | { if zfs receive -udF "$2"; then : > "$recvok"; fi; } ;;
+		age-recipient)
+			{ if "${AGE}" -d -i "$identity" "$b/$sf"; then : > "$ageok"; fi; } | { if zfs receive -udF "$2"; then : > "$recvok"; fi; } ;;
+	esac
+	kill "${RECV_STATUS_PID}" 2>/dev/null || true
+	wait "${RECV_STATUS_PID}" 2>/dev/null || true
+	RECV_STATUS_PID=""
+	aok=0; rok=0
+	[ -e "$ageok" ] && aok=1
+	[ -e "$recvok" ] && rok=1
+	rm -f "$ageok" "$recvok"
+	# Both missing: a receive that quits breaks age's pipe, so age fails
+	# too; a wrong passphrase is then only one of the possible causes.
+	[ "$aok" -eq 1 ] || [ "$rok" -eq 1 ] || die "age -d and zfs receive into $2 both stopped; either can have ended the other, so see their messages above for the cause"
+	[ "$aok" -eq 1 ] || die "age -d failed on ${b}/${sf} (wrong passphrase or identity, or a damaged stream)"
+	[ "$rok" -eq 1 ] || die "zfs receive into $2 failed"
+	zfs list -H -o name -t snapshot "$2@${m_snap}" >/dev/null 2>&1 || die "receive did not produce $2@${m_snap}"
+
+	step "set bootfs and fix up root"
+	BFS="$(printf '%s\n' "$m_bootfs" | sed "s|^${m_pool}/|$2/|")"
+	zpool set bootfs="${BFS}" "$2"
+	fixup_clone_root "${BFS}" "$2" "$3" "$5" "$m_pool" "$m_efiref" "$m_swapref"
+
+	step "write ESP and boot code from bundle"
+	dd if="$b/esp.img" of="/dev/$1p1" bs=1m status=none
+	write_bootcode_from "$1" "$b/pmbr" "$b/gptzfsboot"
+
+	step "remove bundle snapshot from $2"
+	zfs destroy -r "$2@${m_snap}" 2>/dev/null || true
+}
+
+# Runs in the background while a stream is received into pool $1 on disk
+# $2: every 30 s, how much the pool holds, so the wait is never silent.
+# It says nothing until the pool has grown, so that no line comes while
+# age waits for a passphrase. Its sleep is stopped with it.
+receive_status() {
+	trap 'kill "$rs_sleep" 2>/dev/null; exit 0' TERM
+	rs_t0="$(date +%s)"
+	rs_base="$(zpool list -Hp -o allocated "$1" 2>/dev/null)" || rs_base=""
+	while :; do
+		sleep 30 &
+		rs_sleep=$!
+		wait "$rs_sleep" || true
+		rs_have="$(zpool list -Hp -o allocated "$1" 2>/dev/null)" || rs_have=""
+		[ -n "$rs_have" ] && [ "$rs_have" -gt "${rs_base:-0}" ] 2>/dev/null || continue
+		msg "  zfs receive into $1 on $2: $(human_bytes "${rs_have:-0}") written after $(took_text $(( $(date +%s) - rs_t0 ))); waiting for it to end"
+	done
+}
+
 cmd_restore() {
 	src=""; d=""; identity=""; stock=0
 	while [ $# -gt 0 ]; do
@@ -2980,43 +3472,15 @@ cmd_restore() {
 	assert_source_ok
 	warn_if_no_hook
 
-	src="${src%/}"
-	if [ -n "$src" ] && is_bundle "$src"; then
-		BUNDLE="$src"
-	else
-		resolve_store "$src"
-		[ -d "${STOREDIR}" ] || die "${src:-${STORE_MNT}} is neither a bundle nor a store with a ${BUNDLE_SUBDIR} directory"
-		choose_bundle
-	fi
-	b="${BUNDLE}"
-	[ "$(manifest_get "$b" bundle_format)" = "${BUNDLE_FORMAT}" ] || die "bundle format $(manifest_get "$b" bundle_format) is not supported by this opn-zclone (${BUNDLE_FORMAT})"
-	sf="$(manifest_get "$b" stream_file)"
-	enc="$(manifest_get "$b" stream_encryption)"
-	if [ "$enc" != none ]; then
-		command -v age >/dev/null 2>&1 || die "the stream is encrypted with age, which is not installed; ${AGE_HINT}"
-		[ "$enc" = age-recipient ] && [ -z "$identity" ] && die "stream was encrypted to a recipient key; pass --identity FILE"
-	fi
-	m_pool="$(manifest_get "$b" source_pool)"
-	m_alloc="$(manifest_get "$b" source_allocated_bytes)"
-	m_sec="$(manifest_get "$b" source_sector_size)"
-	m_bootfs="$(manifest_get "$b" source_bootfs)"
-	m_efiref="$(manifest_get "$b" efi_ref)"
-	m_swapref="$(manifest_get "$b" swap_ref)"
-	m_snap="$(manifest_get "$b" snapshot)"
-	ESP_SECTORS="$(manifest_get "$b" esp_sectors)"
-	BOOT_SECTORS="$(manifest_get "$b" boot_sectors)"
-	ashift="$(manifest_get "$b" ashift)"
-	[ "$ashift" != "0" ] && [ -n "$ashift" ] || ashift=12
-
-	msg "Bundle: $(bundle_summary "$b")"
-	msg "  from ${m_pool} on $(manifest_get "$b" source_disk) of host $(manifest_get "$b" hostname), made $(manifest_get "$b" created)"
+	restore_pick_bundle "$src"
+	bundle_load "${BUNDLE}" "$identity"
 	step "verify bundle checksums"
 	msg "Verifying checksums (the $(human_bytes "$(manifest_get "$b" stream_bytes)") stream takes a while)"
 	verify_bundle "$b"
+	bundle_features "$b"
 
 	if [ "$stock" -eq 1 ]; then
 		[ "${POOL}" != "${STOCK_POOL}" ] || die "already booted from ${STOCK_POOL}; --stock is for use while booted from a clone"
-		refuse_stock_labels
 		pool="${STOCK_POOL}"; efil="${STOCK_EFI}"; bootl="${STOCK_BOOT}"; swapl="${STOCK_SWAP}"; zfsl="${STOCK_ZFS}"; lbl=""
 	fi
 
@@ -3025,6 +3489,7 @@ cmd_restore() {
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
 	assert_not_in_use "$d"
 	assert_geometry_ok "$d" "$m_alloc" "$m_sec"
+	[ "$stock" -eq 0 ] || refuse_stock_labels "$d"
 
 	existing="$(part_label "$d" 4)"
 	case "$existing" in
@@ -3043,64 +3508,18 @@ cmd_restore() {
 		msg "RESTORE will DESTROY everything on ${d} and make it clone ${lbl} from this bundle."
 		confirm_exact "$lbl"
 	else
-		msg "RESTORE will DESTROY everything on ${d} and make it a stock-named ${STOCK_POOL} from this bundle."
-		confirm_exact "${STOCK_POOL}"
+		confirm_erase "$d" "${STOCK_POOL}" "RESTORE will DESTROY everything on ${d} and make it a stock-named ${STOCK_POOL} from this bundle."
 	fi
 	drive_recheck "$d"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
 	assert_not_in_use "$d"
 	assert_geometry_ok "$d" "$m_alloc" "$m_sec"
-	[ "$stock" -eq 0 ] || refuse_stock_labels
+	[ "$stock" -eq 0 ] || refuse_stock_labels "$d"
 
 	t0="$(date +%s)"
 	log "restore start: opn-zclone ${VERSION} bundle=${b} drive=${d} pool=${pool}"
-
-	step "partition ${d}"
-	partition_target "$d" "$efil" "$bootl" "$swapl" "$zfsl"
-	uuid="$(part_rawuuid "$d" 4)"
-
-	step "create pool ${pool} on ${d}p4"
-	mkdir -p "${ALTROOT}"
-	zpool create -f -o ashift="$ashift" -m none -R "${ALTROOT}" "$pool" "/dev/${d}p4"
-	guid="$(zpool get -H -o value guid "$pool")"
-
-	step "receive stream into ${pool}"
-	# age -d and zfs receive each record success in a flag file, because
-	# the pipeline's status is only the receiver's.
-	ageok="${STATE_DIR}/.restore-age-ok.$$"
-	recvok="${STATE_DIR}/.restore-recv-ok.$$"
-	mkdir -p "${STATE_DIR}"
-	rm -f "$ageok" "$recvok"
-	case "$enc" in
-		none) : > "$ageok"
-			if zfs receive -udF "$pool" < "$b/$sf"; then : > "$recvok"; fi ;;
-		age-passphrase) msg "age will ask for the bundle's passphrase"
-			{ if age -d "$b/$sf"; then : > "$ageok"; fi; } | { if zfs receive -udF "$pool"; then : > "$recvok"; fi; } ;;
-		age-recipient)
-			{ if age -d -i "$identity" "$b/$sf"; then : > "$ageok"; fi; } | { if zfs receive -udF "$pool"; then : > "$recvok"; fi; } ;;
-	esac
-	aok=0; rok=0
-	[ -e "$ageok" ] && aok=1
-	[ -e "$recvok" ] && rok=1
-	rm -f "$ageok" "$recvok"
-	# Both missing: a receive that quits breaks age's pipe, so age fails
-	# too; a wrong passphrase is then only one of the possible causes.
-	[ "$aok" -eq 1 ] || [ "$rok" -eq 1 ] || die "age -d and zfs receive into ${pool} both stopped; either can have ended the other, so see their messages above for the cause"
-	[ "$aok" -eq 1 ] || die "age -d failed on ${b}/${sf} (wrong passphrase or identity, or a damaged stream)"
-	[ "$rok" -eq 1 ] || die "zfs receive into ${pool} failed"
-	zfs list -H -o name -t snapshot "${pool}@${m_snap}" >/dev/null 2>&1 || die "receive did not produce ${pool}@${m_snap}"
-
-	step "set bootfs and fix up root"
-	bfs="$(printf '%s\n' "$m_bootfs" | sed "s|^${m_pool}/|${pool}/|")"
-	zpool set bootfs="$bfs" "$pool"
-	fixup_clone_root "$bfs" "$pool" "$efil" "$swapl" "$m_pool" "$m_efiref" "$m_swapref"
-
-	step "write ESP and boot code from bundle"
-	dd if="$b/esp.img" of="/dev/${d}p1" bs=1m status=none
-	write_bootcode_from "$d" "$b/pmbr" "$b/gptzfsboot"
-
-	step "remove bundle snapshot from ${pool}"
-	zfs destroy -r "${pool}@${m_snap}" 2>/dev/null || true
+	restore_write "$d" "$pool" "$efil" "$bootl" "$swapl" "$zfsl"
+	uuid="${UUID}"; guid="${GUID}"; bfs="${BFS}"
 
 	alloc="$(zpool list -Hp -o allocated "$pool")"
 	step "export ${pool}"
@@ -3144,6 +3563,255 @@ cmd_restore() {
 	store_release
 }
 
+# ---------------------------------------------------------------- rescue
+
+# On OPNsense's installer image every zfs and zpool command that has to
+# tell mountd about shares (a receive with -F, an export) waits for ever:
+# libzfs takes the lock of /var/run/mountd.pid, truncates it and removes
+# it, but /var is a unionfs there, where that removal fails with EDEADLK,
+# so the lock stays held and the next attempt of the same command loops
+# on an empty pid file (pidfile_open, libshare's nfs_commit_shares).
+# With a folder at that path the open fails at once and libshare skips
+# mountd, which does not run there. The folder is made only when nothing
+# is at the path (an empty file left by an earlier attempt is removed
+# first) and removed by on_exit. Not used on an installed system.
+rescue_mountd() {
+	if [ -f "${MOUNTD_PIDFILE}" ] && [ ! -s "${MOUNTD_PIDFILE}" ]; then
+		rm -f "${MOUNTD_PIDFILE}"
+	fi
+	[ ! -e "${MOUNTD_PIDFILE}" ] || return 0
+	mkdir -m 0 "${MOUNTD_PIDFILE}" || die "cannot make the folder '${MOUNTD_PIDFILE}', without which zfs receive waits for ever on this system; nothing was changed"
+	MOUNTD_MADE=1
+}
+
+# The disk under the filesystem that holds path $1, when that is a device
+# (/dev/...); nothing for tmpfs, NFS and the like. Returns 1 when the
+# device cannot be traced to a disk.
+path_disk() {
+	pdk_dev="$(df "$1" 2>/dev/null | awk 'NR == 2 { print $1 }')" || pdk_dev=""
+	case "$pdk_dev" in
+		/dev/*) member_disk "$pdk_dev" ;;
+		'') return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+# RESCUE_KEEP: the disks rescue never offers or takes, "DISK<TAB>why" per
+# line: the one this system was started from (the disk under /), and,
+# given bundle $1, the one that holds it, the one that holds this script
+# and the one that holds the --identity file. A device that cannot be
+# traced to a disk stops the run.
+rescue_keep() {
+	rk_dev="$(mount | awk '$3 == "/" { print $1; exit }')"
+	rk_disk="$(member_disk "${rk_dev:-none}")" || die "cannot tell which drive this system was started from ('${rk_dev}' is mounted on /); refusing, since that drive could otherwise be offered as a target"
+	RESCUE_KEEP="${rk_disk}	the drive this system was started from"
+	[ -n "${1:-}" ] || return 0
+	rk_disk="$(path_disk "$1")" || die "cannot tell which drive holds the bundle '$1'; refusing, since that drive could otherwise be offered as a target"
+	[ -z "$rk_disk" ] || RESCUE_KEEP="${RESCUE_KEEP}
+${rk_disk}	it holds the bundle"
+	rk_disk="$(path_disk "$0")" || die "cannot tell which drive holds this script ('$0'); refusing, since that drive could otherwise be offered as a target"
+	[ -z "$rk_disk" ] || RESCUE_KEEP="${RESCUE_KEEP}
+${rk_disk}	it holds this script"
+	[ -n "${identity:-}" ] || return 0
+	rk_disk="$(path_disk "${identity}")" || die "cannot tell which drive holds the identity file '${identity}'; refusing, since that drive could otherwise be offered as a target"
+	[ -z "$rk_disk" ] || RESCUE_KEEP="${RESCUE_KEEP}
+${rk_disk}	it holds the identity file"
+}
+
+# Why disk $1 cannot take rescue's bundle, on one line, or nothing.
+# RESCUE_KEEP lists "DISK<TAB>why" for the disks that are never a target.
+rescue_problem() {
+	rp_why="$(printf '%s\n' "${RESCUE_KEEP}" | awk -F'\t' -v d="$1" '$1 == d { print $2; exit }')"
+	if [ -n "$rp_why" ]; then printf '%s\n' "$rp_why"; return 0; fi
+	if printf '%s\n' "${POOL_DISKS}" | grep -qxF -- "$1"; then printf 'a member of an imported pool\n'; return 0; fi
+	if disk_has_mounts "$1"; then mounts_text; return 0; fi
+	if [ "$(part_label "$1" 1)" = "${STORE_LABEL}" ]; then printf 'a bundle store\n'; return 0; fi
+	geometry_problem "$1" "$m_alloc" "$m_sec"
+}
+
+# Disks that can take the bundle, one per line; the others, with why,
+# in RESCUE_LEFT.
+rescue_targets() {
+	RESCUE_LEFT=""
+	for rt_d in $(sysctl -n kern.disks | tr ' ' '\n' | sort); do
+		case "$(disk_geometry "$rt_d" 2>/dev/null)" in
+			''|*' 0') RESCUE_LEFT="${RESCUE_LEFT}  ${rt_d}: no media
+"; continue ;;
+		esac
+		rt_why="$(rescue_problem "$rt_d")"
+		if [ -n "$rt_why" ]; then
+			RESCUE_LEFT="${RESCUE_LEFT}  ${rt_d}: ${rt_why}
+"
+		else
+			RESCUE_OK="${RESCUE_OK} ${rt_d}"
+		fi
+	done
+}
+
+# rescue: restore a bundle onto a drive from OPNsense's installer image
+# (live system, / not on ZFS), as a normal system: pool zroot, stock labels.
+cmd_rescue() {
+	src=""; d=""; identity=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--identity) [ $# -ge 2 ] || usage; identity="$2"; shift ;;
+			-*) usage ;;
+			*) if [ -z "$src" ]; then src="$1"; elif [ -z "$d" ]; then d="$1"; else usage; fi ;;
+		esac
+		shift
+	done
+	if rs_root="$(root_pool)"; then
+		die "this system runs from ZFS (pool ${rs_root}); rescue is for OPNsense's installer image. Here 'opn-zclone restore-bundle --stock' makes a drive from a bundle"
+	fi
+	command -v zdb >/dev/null 2>&1 || die "missing tool: zdb"
+	if zpool list -H -o name "${STOCK_POOL}" >/dev/null 2>&1; then
+		die "a pool named ${STOCK_POOL} is already imported on this system, and rescue makes a new pool of that name; nothing was changed. 'zpool export ${STOCK_POOL}' releases it"
+	fi
+	POOL=""
+
+	NO_POOL_WORK=1
+	mkdir -p "${ALTROOT}" 2>/dev/null || ALTROOT="${TMPDIR:-/tmp}/zclone"
+	rescue_keep
+	rescue_mountd
+
+	if [ -z "$src" ]; then
+		src="$(dirname "$0")"
+		[ -d "${src}/${BUNDLE_SUBDIR}" ] || die "no store named, and there is no ${BUNDLE_SUBDIR} folder beside this script ('$0'). Mount the bundle store and run the script from it: mount -o ro /dev/gpt/${STORE_LABEL} /mnt, then sh /mnt/opn-zclone rescue"
+	fi
+	restore_pick_bundle "$src"
+	b="${BUNDLE}"
+	rescue_keep "$b"
+
+	# age: the one installed, else the copy create-bundle keeps at the top
+	# of the store, once its checksum is right.
+	if [ "$(manifest_get "$b" stream_encryption)" != none ] && ! command -v age >/dev/null 2>&1; then
+		rs_top="$(dirname "$(dirname "$b")")"
+		[ -f "${rs_top}/age" ] && [ -f "${rs_top}/age.sha256" ] || die "the stream is encrypted with age, which this system does not have, and the store has no copy of it beside opn-zclone ('${rs_top}/age'). Put the FreeBSD build of age (https://github.com/FiloSottile/age/releases) in /tmp and run again with: PATH=/tmp:\$PATH sh $0 rescue"
+		[ "$(sha256 -q "${rs_top}/age")" = "$(awk '{ print $1; exit }' "${rs_top}/age.sha256")" ] || die "the store's copy of age ('${rs_top}/age') does not match its checksum in 'age.sha256'; nothing was changed"
+		make_work_dir
+		cp "${rs_top}/age" "${WORK_DIR}/age" && chmod 0700 "${WORK_DIR}/age" || die "cannot copy the store's age to '${WORK_DIR}'"
+		AGE="${WORK_DIR}/age"
+		msg "Using the store's copy of age ('${rs_top}/age', checksum checked)."
+	fi
+	bundle_load "$b" "$identity"
+	bundle_features "$b"
+	pool="${STOCK_POOL}"
+
+	step "verify bundle checksums"
+	msg "Verifying checksums (the $(human_bytes "$(manifest_get "$b" stream_bytes)") stream takes a while)"
+	verify_bundle "$b"
+
+	# A wrong passphrase or identity is found now, by decrypting the
+	# first KiB, before any drive is erased.
+	if [ "$enc" != none ]; then
+		step "test the bundle's key"
+		[ "$enc" != age-passphrase ] || msg "age asks for the passphrase twice: now, to test it before anything is erased, and again for the restore."
+		if [ "$enc" = age-recipient ]; then
+			rs_n="$({ "${AGE}" -d -i "$identity" "$b/$sf" 2>&1 >&3 | sed 's/^/  /' >&2; } 3>&1 | head -c 1024 | wc -c | tr -d ' ')"
+		else
+			rs_n="$({ "${AGE}" -d "$b/$sf" 2>&1 >&3 | sed 's/^/  /' >&2; } 3>&1 | head -c 1024 | wc -c | tr -d ' ')"
+		fi
+		[ "$rs_n" -gt 0 ] || die "age could not decrypt the stream (wrong passphrase or identity, see above); nothing was changed"
+		msg "The key opens the stream."
+	fi
+
+	step "choose the drive"
+	need_pool_disks
+	RESCUE_OK=""
+	rescue_targets
+	if [ -n "$d" ]; then
+		disk_exists "$d" || die "no such disk: $d"
+		rs_why="$(rescue_problem "$d")"
+		[ -z "$rs_why" ] || die "${d} cannot take the bundle: ${rs_why}"
+	else
+		[ -z "${RESCUE_LEFT}" ] || { msg "Drives left out:"; printf '%s' "${RESCUE_LEFT}"; }
+		set -- ${RESCUE_OK}
+		[ $# -gt 0 ] || die "no drive can take this bundle (see above); nothing was changed"
+		msg "Drives that can take the bundle:" >&2
+		pick_one "$@" || PICK="$(wait_for_new_disk)"
+		d="${PICK}"
+		rs_why="$(rescue_problem "$d")"
+		[ -z "$rs_why" ] || die "${d} cannot take the bundle: ${rs_why}"
+	fi
+
+	show_drive "$d"
+	# Another drive with a zroot or the stock labels is not refused: it may
+	# be the failing built-in drive, which cannot be unplugged. It is named
+	# now and again at the end, worked out anew there.
+	other_systems "$d"
+	if [ -n "${OTHER_SYSTEMS}" ]; then
+		msg "Other drives hold a pool named ${STOCK_POOL} or the stock labels:"
+		other_systems_text
+		msg "rescue can go on, but the firewall must not be started with such a drive attached. ${OTHER_SYSTEMS_RISK}"
+		msg "Disconnect it before you start the firewall, or, if it is built in, erase it (rescue shows how at the end) or switch it off in the BIOS."
+	fi
+	confirm_erase "$d" "${STOCK_POOL}" "RESCUE will DESTROY everything on ${d} and make it this system's drive from the bundle:
+  pool ${STOCK_POOL}, labels ${STOCK_EFI}/${STOCK_BOOT}/${STOCK_SWAP}/${STOCK_ZFS}, as a fresh install has them."
+	drive_recheck "$d"
+	rescue_keep "$b"
+	need_pool_disks
+	rs_why="$(rescue_problem "$d")"
+	[ -z "$rs_why" ] || die "${d} cannot take the bundle: ${rs_why}; nothing was changed"
+
+	t0="$(date +%s)"
+	log "rescue start: opn-zclone ${VERSION} bundle=${b} drive=${d}"
+	restore_write "$d" "$pool" "${STOCK_EFI}" "${STOCK_BOOT}" "${STOCK_SWAP}" "${STOCK_ZFS}"
+	alloc="$(zpool list -Hp -o allocated "$pool")"
+	t1="$(date +%s)"
+
+	# The check: the whole pool read back (scrub), then the EFI partition
+	# and the boot code read from the drive and compared with the
+	# bundle's files.
+	step "check ${pool} on ${d}"
+	VF_PROBLEM=""; VF_READ_ERRORS=0
+	scrub_pool "$pool" "$d"
+	step "export ${pool}"
+	export_clone "$pool"
+	sync
+	rs_differ=""
+	[ "$(sha256 -q "/dev/${d}p1" 2>/dev/null)" = "$(sha256 -q "$b/esp.img")" ] || rs_differ="${rs_differ}EFI partition, "
+	[ "$(device_head "/dev/${d}p2" "$(wc -c < "$b/gptzfsboot")" | sha256 -q)" = "$(sha256 -q "$b/gptzfsboot")" ] || rs_differ="${rs_differ}legacy boot code, "
+	[ "$(device_head "/dev/${d}" 446 | sha256 -q)" = "$(head -c 446 "$b/pmbr" | sha256 -q)" ] || rs_differ="${rs_differ}protective MBR, "
+	t2="$(date +%s)"
+	log "rescue complete: drive=${d} pool=${pool} guid=${GUID} elapsed=$((t1 - t0))s check=$((t2 - t1))s${rs_differ:+ differs=${rs_differ%, }}${VF_PROBLEM:+ problem=${VF_PROBLEM%; }}"
+	step "done"
+	msg ""
+	msg "==> ${d} restored from $(basename "$b"): pool ${pool}, bootfs ${BFS}, $(human_bytes "$alloc"), copied in $(took_text $((t1 - t0))), checked in $(took_text $((t2 - t1)))."
+	msg ""
+	if [ -z "$rs_differ" ] && [ -z "${VF_PROBLEM}" ]; then
+		verdict_line MATCH "" "The whole pool read back with 0 errors; the EFI partition, legacy boot code and protective MBR on ${d} are the bundle's."
+		msg ""
+		other_systems "$d"
+		if [ -z "${OTHER_SYSTEMS}" ]; then
+			msg "    Shut down (shutdown -p now), remove the installer stick and the bundle store, then start the firewall from ${d}."
+			return 0
+		fi
+		msg "    Do not start the firewall yet. These drives hold a pool named ${STOCK_POOL} or the stock labels:"
+		other_systems_text "      "
+		msg "    ${OTHER_SYSTEMS_RISK}"
+		msg "    Disconnect each of them. One that is built in: erase it now, from this shell, before you shut down"
+		msg "    (drive names can change at the next start), with:"
+		other_systems_text erase
+		msg "    or switch it off in the BIOS. Then shut down (shutdown -p now), remove the installer stick and the"
+		msg "    bundle store, and start the firewall from ${d}."
+		return 0
+	fi
+	if [ -n "$rs_differ" ]; then
+		rs_text="Not as in the bundle: ${rs_differ%, }."
+		[ -z "${VF_PROBLEM}" ] || rs_text="${rs_text} Reading the pool back: ${VF_PROBLEM%; }."
+		verdict_line DIFFERENT "" "${rs_text} Do not rely on this drive."
+	else
+		verdict_line FAILED "" "Reading the pool back: ${VF_PROBLEM%; }. Do not rely on this drive."
+	fi
+	msg ""
+	if [ "${VF_READ_ERRORS:-0}" -eq 1 ]; then
+		msg "    Do not start from ${d}: replace the drive, then run rescue again."
+	else
+		msg "    Do not start from ${d}; run rescue again."
+	fi
+	die "${pool} on ${d} did not pass the check (see above)"
+}
+
 # Bundle store drive: one GPT partition, UFS2 with soft updates, labelled
 # so it can be found and mounted by label on any boot.
 cmd_store() {
@@ -3185,7 +3853,8 @@ cmd_store() {
 		mount -t ufs -o noatime "/dev/${d}p1" "${STORE_MNT}"
 		mkdir -p "${STORE_MNT}/${BUNDLE_SUBDIR}"
 		chmod 0700 "${STORE_MNT}/${BUNDLE_SUBDIR}"
-		printf 'opn-zclone bundle store, created %s on %s\nBundles live in %s/. Linux reads this drive read-only: mount -t ufs -o ro,ufstype=ufs2 /dev/sdXN /mnt\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$(hostname)" "${BUNDLE_SUBDIR}" > "${STORE_MNT}/README.txt"
+		printf 'opn-zclone bundle store, created %s on %s\nBundles live in %s/. Linux reads this drive read-only: mount -t ufs -o ro,ufstype=ufs2 /dev/sdXN /mnt\nA firewall whose drive died: start OPNsense'"'"'s installer image, log in as root, take the shell, then:\n  mount -o ro /dev/gpt/%s /mnt\n  sh /mnt/opn-zclone rescue\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$(hostname)" "${BUNDLE_SUBDIR}" "${STORE_LABEL}" > "${STORE_MNT}/README.txt"
+		store_put_rescue "${STORE_MNT}" || warn "could not put opn-zclone at the top of the store for 'rescue'"
 		sync
 		umount "${STORE_MNT}"
 		log "store: formatted ${d} as ${STORE_LABEL}"
@@ -3758,7 +4427,7 @@ case "$1" in
 esac
 need_root
 need_tools
-case "$1" in install|update|install-guard|remove-guard|list-bundles|prune-bundles|set-keep) ;; *) detect_source ;; esac
+case "$1" in install|update|install-guard|remove-guard|list-bundles|prune-bundles|set-keep|rescue) ;; *) detect_source ;; esac
 cmd="$1"; shift
 case "$cmd" in
 	register-clone)   cmd_register "$@" ;;
@@ -3772,6 +4441,7 @@ case "$cmd" in
 	prune-bundles)    cmd_prune_bundles "$@"; STEP="done" ;;
 	set-keep)         cmd_set_keep "$@"; STEP="done" ;;
 	restore-bundle)   cmd_restore "$@" ;;
+	rescue)           cmd_rescue "$@" ;;
 	init-store)       cmd_store init "$@"; STEP="done" ;;
 	mount-store)      cmd_store mount "$@"; STEP="done" ;;
 	umount-store|unmount-store) cmd_store umount "$@"; STEP="done" ;;

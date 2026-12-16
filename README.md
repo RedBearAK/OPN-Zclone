@@ -14,6 +14,7 @@ If you know Carbon Copy Cloner on the Mac, this is the same idea for OPNsense, i
 - Checks each copy against the system it was made from, read back from the drive, and shows the result in a short report
 - Turns a clone back into a permanent internal drive with the standard OPNsense names
 - Saves the system as a bundle, with optional encryption, and restores a bundle to a new bootable drive
+- Rebuilds a dead firewall's drive from a bundle, with nothing but the bundle store and an OPNsense installer stick
 - Keeps a set number of bundles, and can run unattended from the OPNsense cron page
 - Keeps a clone drive that was left plugged in from being mounted over the running system at startup
 - Refuses drives that belong to the running system or are in use
@@ -198,7 +199,7 @@ It compares the clone with the firewall as it was when the clone's last copy was
 opn-zclone make-primary
 ```
 
-That copies the running clone to the new drive under the standard names and checks the copy. Shut down, unplug the clone, and start from the new drive. If the check does not pass, keep running from the clone.
+That copies the running clone to the new drive under the standard names and checks the copy. The old internal drive can be used again too: the command shows what is on it and asks for the drive's name as well before it erases it. Shut down, unplug the clone, and start from the new drive. If the check does not pass, keep running from the clone.
 
 Booting from a clone has been tried on a real firewall and in a virtual machine, and it came up normally. `make-primary` has been tried in the virtual machine. Try booting from your clone once before you need it, because firmware differs.
 
@@ -236,6 +237,36 @@ opn-zclone restore-bundle
 ```
 
 You choose the bundle, then the drive. The checksums are verified before the drive is erased. For a bundle encrypted with a passphrase, the passphrase is asked for after that; if you mistype it, run the restore again. Each bundle also carries a copy of the script and a `README.txt` with the steps for doing it by hand.
+
+### When the firewall's drive has died and you only have a bundle store
+
+`rescue` puts a bundle onto a new internal drive from OPNsense's own installer stick. It needs no network, no second computer and no clone.
+
+**Do this once, while the firewall still works:** run `opn-zclone create-bundle` with version 20261215.6 or newer. That puts a copy of the script at the top of the store, and a copy of `age` too when the bundle is encrypted. A store that only has bundles from older versions lacks it. Keep an installer stick with the store: the "serial" or "vga" image from [opnsense.org](https://opnsense.org/download/), of the same release as the bundle or newer.
+
+When the drive has died:
+
+1. Put the new drive in, plug in the installer stick and the store, and start the firewall from the stick.
+2. Log in as `root` with the password `opnsense`, and choose `8` (Shell).
+3. Type these two lines:
+
+   ```
+   mount -o ro /dev/gpt/zclone-store /mnt
+   sh /mnt/opn-zclone rescue
+   ```
+
+4. Choose the bundle, then the drive. The installer stick, the store and any drive in use are never offered, and the list says why each was left out.
+5. Read what it shows and type what it asks for. A drive that still holds a system takes two answers: the drive's name, then `zroot`.
+6. Wait for `MATCH`. The whole drive has then been read back, and its boot files compared with the bundle. If it says `DIFFERENT` or `FAILED`, do not rely on that drive.
+7. Type `shutdown -p now`, remove the stick and the store, and start the firewall. It comes up as a normal installation with the bundle's settings.
+
+A bundle encrypted with a passphrase asks for it twice: once as a test before anything is erased, and again for the copy. A bundle encrypted to a key needs `--identity FILE` at the end of the second line, with the key file on another stick. Mount that stick first, on a folder you make under `/tmp`; the rest of the installer system is read-only.
+
+**If the old drive is still in the firewall,** do not start with it attached. In a test, the firewall then ran the old drive's system, although it was started from the restored drive. `rescue` names such a drive before it begins and again at the end. Disconnect it, switch it off in the BIOS, or erase it with the command that `rescue` prints, in the same shell, before you shut down.
+
+**If the new firewall is a different machine,** check which network port is LAN and which is WAN before you connect the cables. OPNsense remembers ports by name, and the same name can be another socket on another board.
+
+`rescue` has been tested in a virtual machine, not yet on a real firewall.
 
 ### From the cron page
 
