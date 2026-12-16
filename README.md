@@ -6,6 +6,8 @@ Bootable copies of a running OPNsense firewall, on another drive or as files.
 
 If you know Carbon Copy Cloner on the Mac, this is the same idea for OPNsense, in a terminal.
 
+Common questions, such as which drives can stay plugged in and what to do when something broke, are answered in the [FAQ](FAQ.md).
+
 > **This tool erases drives.** Every command that does so shows you the drive first and asks you to type a confirmation. Read what it shows. You use it at your own risk, and you should have a separate backup of your OPNsense configuration.
 
 ## What it does
