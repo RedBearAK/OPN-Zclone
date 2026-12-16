@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -869,6 +870,108 @@ class NameQuestion(BundleStore):
         done = self.harness("confirm_name_if_system da8; echo 'no question'")
         self.assertIn("no question", done.stdout, done.stderr)
 
+class ClaimsCovered(StoreCase):
+    """Behaviour the code and its texts claim, each tested by name."""
+
+    def status_stand_in(self, scan, rows="", errors="No known data errors"):
+        text = ("  pool: zclone-A\n state: ONLINE\n  scan: {}\nconfig:\n\n"
+                "\tNAME        STATE     READ WRITE CKSUM\n\tzclone-A    ONLINE       0     0     0\n{}"
+                "\nerrors: {}\n").format(scan, rows, errors)
+        write(os.path.join(self.fx, "status.zclone-A"), text)
+
+    def scrub(self):
+        return self.harness('VF_PROBLEM=""; VF_READ_ERRORS=0; scrub_pool zclone-A da4; '
+                            'echo "problem=[$VF_PROBLEM] read_errors=$VF_READ_ERRORS"')
+
+    def test_a_scrub_that_repaired_something_is_a_problem(self):
+        self.status_stand_in("scrub repaired 1.50M in 00:00:07 with 0 errors on Tue Dec 16 01:02:03 2026")
+        self.assertIn("problem=[the scrub found errors; ] read_errors=1", self.scrub().stdout)
+
+    def test_a_scrub_that_did_not_finish_is_a_problem(self):
+        for scan in ("scrub canceled on Tue Dec 16 01:02:03 2026", "resilvered 12K in 00:00:01 with 0 errors on Tue Dec 16 2026", ""):
+            self.status_stand_in(scan)
+            self.assertIn("problem=[the scrub did not finish; ] read_errors=0", self.scrub().stdout, scan)
+
+    def test_error_counts_are_read_before_the_export(self):
+        self.status_stand_in("scrub repaired 0B in 00:00:07 with 0 errors on Tue Dec 16 01:02:03 2026",
+                             "\t  da4p4     ONLINE       0     2     7\n\t  da5p4     ONLINE       3     0     0\n")
+        self.assertIn("problem=[3 read errors, 2 write errors, 7 checksum errors; ] read_errors=1", self.scrub().stdout)
+        self.status_stand_in("scrub repaired 0B in 00:00:07 with 0 errors on Tue Dec 16 01:02:03 2026", "",
+                             "1 data errors, use '-v' for a list")
+        self.assertIn("problem=[data errors; ] read_errors=1", self.scrub().stdout)
+
+    def test_room_is_never_made_by_deleting_the_newest_bundle(self):
+        # Two bundles of this system; one too few to make room: the newest stays.
+        write(os.path.join(self.bin, "df"), '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Avail Capacity Mounted\\n'
+              '/dev/gpt/zclone-store 900000 10 1000 1%% /x\\n"\n')
+        os.chmod(os.path.join(self.bin, "df"), 0o755)
+        done = self.harness('STOREDIR="{}"; pruned_for_space=0; make_room_for_bundle 104857600 1 512'.format(self.bundles))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("even after deleting every older bundle of this system", done.stderr)
+        self.assertEqual(sorted(os.listdir(self.bundles)), self.before)
+        for name in ("fw-20261102T031500Z", "fw-20261009T120000Z"):
+            os.rename(os.path.join(self.bundles, name), os.path.join(self.tmp, name))
+        done = self.harness('STOREDIR="{}"; pruned_for_space=0; make_room_for_bundle 104857600 1 512'.format(self.bundles))
+        self.assertIn("the newest, fw-20261119T224107Z, is never deleted for space", done.stderr)
+        self.assertIn("fw-20261119T224107Z", os.listdir(self.bundles))
+
+    def test_an_empty_stream_is_refused(self):
+        zfs = os.path.join(self.bin, "zfs")
+        with open(zfs) as handle:
+            body = handle.read()
+        write(zfs, body.replace("  send)\n", "  send)\n    case \"$*\" in *-v*) printf 'size\\t0\\n' >&2 ;; esac; exit 0\n", 1))
+        done = self.run_zclone("create-bundle", self.store, "--keep", "1")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("stream file is empty", done.stderr)
+        self.assertEqual(sorted(os.listdir(self.bundles)), self.before)
+
+    def test_the_restore_headroom_is_30_percent_of_the_data(self):
+        done = self.harness('ESP_SECTORS=532480; BOOT_SECTORS=1024; need_bytes_for 10000000000 512 64023257088')
+        self.assertEqual(done.stdout.strip(), str(10000000000 * 13 // 10 + (532480 + 1024) * 512 + 8589934592), done.stderr)
+        done = self.harness('ESP_SECTORS=66584; BOOT_SECTORS=128; need_bytes_for 777777777 4096 16000000000')
+        self.assertEqual(done.stdout.strip(), str(777777777 * 13 // 10 + (66584 + 128) * 4096 + 2147483648), done.stderr)
+
+    def test_on_exit_removes_the_install_file_stops_the_status_lines_and_unmounts_a_wipe_store(self):
+        install_tmp = os.path.join(self.tmp, "opn-zclone.new.4242")
+        write(install_tmp, "half a script")
+        write(os.path.join(self.bin, "umount"), '#!/bin/sh\necho "umount $*" >> "$FX/umount.log"\n')
+        os.chmod(os.path.join(self.bin, "umount"), 0o755)
+        done = self.harness('INSTALL_TMP="{}"; sleep 30 & RECV_STATUS_PID=$!; echo "$RECV_STATUS_PID" > "$FX/status.pid"; '
+                            'STORE_MNT="$FX/storemnt"; WIPE_MOUNTED=1; exit 1'.format(install_tmp))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertFalse(os.path.exists(install_tmp))
+        with open(os.path.join(self.fx, "status.pid")) as handle:
+            pid = int(handle.read())
+        self.assertFalse(running(pid), "the status lines' process still runs")
+        with open(os.path.join(self.fx, "umount.log")) as handle:
+            self.assertIn("umount " + os.path.join(self.fx, "storemnt"), handle.read())
+
+
+class ScriptCheck(ZcloneCase):
+    """update's check of a new file: shebang, header, one VERSION, the last line, sh -n."""
+
+    GOOD = '#!/bin/sh\n#\n# opn-zclone - maintain bootable ZFS clones\nVERSION="20261216.3"\necho ready\n\n# End of File #\n'
+
+    def check(self, text):
+        path = os.path.join(self.tmp, "candidate")
+        write(path, text)
+        write(os.path.join(self.bin, "sh"), "#!/bin/sh\nexec {} \"$@\"\n".format(SH_PATH))
+        os.chmod(os.path.join(self.bin, "sh"), 0o755)
+        return self.harness('script_check "{}" && echo PASSED'.format(path)).stdout
+
+    def test_a_good_file_passes(self):
+        self.assertEqual(self.check(self.GOOD), "PASSED\n")
+
+    def test_each_part_is_checked(self):
+        for text, says in (
+                (self.GOOD.replace("# opn-zclone - ", "# other-tool - "), "its header does not name it"),
+                (self.GOOD.replace('VERSION="20261216.3"', 'VERSION="2026121"'), "no single valid VERSION line"),
+                (self.GOOD.replace('VERSION="20261216.3"\n', 'VERSION="20261216.3"\nVERSION="20261217.0"\n'), "no single valid VERSION line"),
+                (self.GOOD.replace("echo ready", "if then fi ("), "does not pass the shell's syntax check"),
+                (self.GOOD.replace("#!/bin/sh", "<!DOCTYPE html>"), "is not a shell script")):
+            self.assertIn(says, self.check(text), says)
+
+
 # Drives as files: /dev/NAME is fx/dev.NAME for dd (both ways) and
 # device_head; the scrub finds nothing.
 DEVICE_FILES = ('scrub_pool() { :; }; '
@@ -938,6 +1041,19 @@ class RestoreCheck(BundleStore):
         self.assertIn("  DIFFERENT  Not as in the bundle: EFI partition. Do not rely on this drive.", done.stdout)
         self.assertIn("da9 is not as in the bundle", done.stderr)
         self.assertIn("result=DIFFERENT\nverified=not as in the bundle: EFI partition\n", self.clone_state())
+
+
+def running(pid):
+    """Is process PID alive (a zombie counts as ended)? Waits up to 5 s for it to end."""
+    for _ in range(50):
+        try:
+            with open("/proc/{}/stat".format(pid)) as handle:
+                if handle.read().rsplit(") ", 1)[1].startswith("Z"):
+                    return False
+        except FileNotFoundError:
+            return False
+        time.sleep(0.1)
+    return True
 
 
 def write_bytes(path, data):
