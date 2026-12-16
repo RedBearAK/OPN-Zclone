@@ -109,8 +109,8 @@ class KeepCounts(StoreCase):
         self.assertIn("other-20261001T000000Z", os.listdir(self.bundles))
 
 
-class Labels(ZcloneCase):
-    """valid_label by text, forget-clone's argument checked, registry and snapshots compared exactly."""
+class RegistryCase(ZcloneCase):
+    """A registry of three clones."""
 
     REGISTRY = ("zclone-A|uuid-a|111|ident-a|64023257088|2026-11-02 03:15:00\n"
                 "zclone-spare1|uuid-s|222|ident-s|32023257088|2026-11-19 22:41:07\n"
@@ -120,6 +120,10 @@ class Labels(ZcloneCase):
         super().setUp()
         self.registry = os.path.join(self.state, "registry")
         write(self.registry, self.REGISTRY)
+
+
+class Labels(RegistryCase):
+    """valid_label by text, forget-clone's argument checked, registry and snapshots compared exactly."""
 
     def test_valid_label_takes_letters_and_digits_only(self):
         good = ("zclone-A", "zclone-spare1", "zclone-ABCDEFGHIJKLMNOP", "zclone-7")
@@ -183,7 +187,7 @@ def fill_disk_for(case, mark, tools=("awk", "grep", "cat")):
         os.chmod(path, 0o755)
 
 
-class OneWriter(Labels):
+class OneWriter(RegistryCase):
     """The registry and the store's policy are written whole, checked and renamed; a failed write stops."""
 
     def test_a_failed_registry_write_keeps_the_old_registry_and_stops(self):
