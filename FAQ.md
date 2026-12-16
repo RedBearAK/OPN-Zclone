@@ -149,7 +149,9 @@ You can own several bundle stores too, but they all carry the same label, so plu
 
 Usually, if it is another 64-bit Intel or AMD computer. The same goes for a drive restored from a bundle. The network ports are the main thing to check.
 
-> **Warning: LAN and WAN can swap places without any message.**
+> [!WARNING]
+> **LAN and WAN can swap places without any message.**
+>
 > OPNsense recognizes network ports by name, such as `igc0` and `igc1`, not by their physical position or MAC address. If the other computer has ports with the same names in a different order, your LAN settings end up on the port you thought was WAN. OPNsense won't ask or warn you.
 >
 > Before you connect anything:
