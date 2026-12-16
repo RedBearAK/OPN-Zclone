@@ -3272,6 +3272,12 @@ store_release() {
 # STOREDIR.
 resolve_store() {
 	st="${1%/}"
+	# A space or a glob character in the store's path is refused: the
+	# path goes into loops over bundle folders, into messages and into
+	# commands shown to be copied, where it would split or expand.
+	case "$st" in
+		*[[:space:]*?[]*) die "the store path '${st}' holds a space, a tab or one of * ? [; use a path without them (a link to it will do)" ;;
+	esac
 	if [ -z "$st" ]; then
 		store_automount || die "no store given and no bundle store drive is attached; 'opn-zclone create-store' makes one, or give a directory"
 		st="${STORE_MNT}"

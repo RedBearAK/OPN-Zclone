@@ -329,6 +329,26 @@ class ExtraArguments(ZcloneCase):
         self.assertNotIn("too many arguments", done.stderr)
 
 
+class StorePath(ZcloneCase):
+    """resolve_store refuses a store path with whitespace or glob characters, with a clear message."""
+
+    def test_a_store_path_with_a_space_or_glob_character_is_refused(self):
+        for name in ("my store", "st*re", "a?b", "[ab]", "tab\there", "new\nline", "end "):
+            folder = os.path.join(self.tmp, name)
+            os.makedirs(os.path.join(folder, "zclone-bundles"))
+            for command in (["create-bundle", folder], ["list-bundles", folder], ["set-keep", "3", folder]):
+                done = self.run_zclone(*command)
+                self.assertEqual(done.returncode, 1, repr(name) + ": " + done.stdout + done.stderr)
+                self.assertIn("holds a space, a tab or one of * ? [", done.stderr, repr(name))
+            self.assertEqual(os.listdir(os.path.join(folder, "zclone-bundles")), [], repr(name))
+
+    def test_a_plain_path_is_taken(self):
+        folder = os.path.join(self.tmp, "store-2026_12.x")
+        os.makedirs(folder)
+        done = self.run_zclone("set-keep", "3", folder)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+
 def subprocess_label(case, label):
     done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,
                            label], capture_output=True, text=True, env=case.env(), timeout=60)
