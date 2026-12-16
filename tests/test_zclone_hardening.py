@@ -1182,6 +1182,23 @@ class NoMedia(ZcloneCase):
         self.assertIn("no such drive: 'cd0'", done.stderr)
 
 
+class SectionLabels(unittest.TestCase):
+    """The boxed section labels: ASCII, within 100 columns, all listed in the header and found by one grep."""
+
+    def test_the_labels_and_the_header_list_agree(self):
+        with open(SCRIPT) as handle:
+            text = handle.read()
+        names = [line.strip("#").strip() for line in text.splitlines() if re.match(r"^#+  [A-Z]", line)]
+        self.assertGreaterEqual(len(names), 16)
+        header = text[:text.index("# Version: the VERSION line below")]
+        listed = header.split("lists them):\n", 1)[1].replace("#", " ").replace("\n", " ")
+        self.assertEqual([n.strip() for n in listed.rstrip(". \n").split(",")], names)
+        for line in text.splitlines():
+            if line.startswith("###"):
+                self.assertLessEqual(len(line), 100, line)
+        self.assertTrue(text.isascii())
+
+
 class TwoStores(ZcloneCase):
     """With two store drives attached, nothing is mounted by the shared label."""
 

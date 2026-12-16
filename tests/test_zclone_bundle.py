@@ -51,6 +51,17 @@ STD_PATH_LINE = 'STD_PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/lo
 HOST_UUID = "00000000-1111-4222-8333-0000000000a1"
 OTHER_UUID = "00000000-1111-4222-8333-0000000000b2"
 
+# The top line of main's section label: the script before it is the
+# library the tests source.
+MAIN_LABEL = r"^#+  MAIN  #+$"
+
+
+def split_at_main(text):
+    """The script before main's section label, and from it on."""
+    at = re.search(MAIN_LABEL, text, re.M).start()
+    return text[:at], text[at:]
+
+
 # geom disk list DISK as FreeBSD prints it, with the Mode the kernel would
 # show: r1w1e1 when something the other stand-ins show is on the drive (a
 # mount, active swap, a member of an imported pool), by the drive's name,
@@ -249,10 +260,9 @@ class ZcloneCase(unittest.TestCase):
             text = text.replace(old, new)
         self.script = os.path.join(self.tmp, "opn-zclone")
         write(self.script, text)
-        marker = "# ---------------------------------------------------------------- main"
-        self.assertEqual(text.count(marker), 1)
+        self.assertEqual(len(re.findall(MAIN_LABEL, text, re.M)), 1)
         self.library = os.path.join(self.tmp, "zclone-lib")
-        write(self.library, text.split(marker)[0])
+        write(self.library, split_at_main(text)[0])
         for name, value in (("send_mode", "ok"), ("age_mode", "ok"), ("recv_mode", "ok"), ("snaps", ""), ("pools", "zroot\n"),
                             ("mounts", "zroot/ROOT/default on / (zfs, local, noatime, nfsv4acls)\n")):
             write(os.path.join(self.fx, name), value)

@@ -16,7 +16,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from test_zclone_bundle import SCRIPT, SH, STD_PATH_LINE, ZcloneCase, which, write
+from test_zclone_bundle import SCRIPT, SH, STD_PATH_LINE, ZcloneCase, split_at_main, which, write
 
 # Old name -> today's name.
 OLD = {"register-clone": "create-clone", "run-clone": "refresh-clone", "run": "refresh-clone",
@@ -31,7 +31,7 @@ def script_text():
 
 def dispatch_names(text):
     """The command names of main's dispatch table (the last case on $CMD)."""
-    main = text.split("# ---------------------------------------------------------------- main")[1]
+    main = split_at_main(text)[1]
     table = main[main.rindex('case "$CMD" in'):]
     table = table[:table.index("\nesac")]
     names = set()
@@ -242,8 +242,7 @@ class PathAndTools(ZcloneCase):
         self.assertEqual(text.count(STD_PATH_LINE + "\n"), 1)
         self.assertIn('PATH="${STD_PATH}${PATH:+:${PATH}}"\nexport PATH\n', text)
         lib = os.path.join(self.tmp, "path-lib")
-        write(lib, text.replace(STD_PATH_LINE, 'STD_PATH="/standard/sbin:/standard/bin"').split(
-            "# ---------------------------------------------------------------- main")[0])
+        write(lib, split_at_main(text.replace(STD_PATH_LINE, 'STD_PATH="/standard/sbin:/standard/bin"'))[0])
         done = subprocess.run([SH, "-c", '. "$1"; printf "%s" "$PATH"', "harness", lib],
                               capture_output=True, text=True, env={"PATH": "/tmp/age-here:" + self.bin}, timeout=60)
         self.assertEqual(done.stdout, "/standard/sbin:/standard/bin:/tmp/age-here:" + self.bin)

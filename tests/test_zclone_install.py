@@ -21,7 +21,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from test_zclone_bundle import SH, ZcloneCase, write
+from test_zclone_bundle import SH, ZcloneCase, split_at_main, write
 
 EXTRA_STUBS = {
     "install": r'''mode=""; fail=0
@@ -99,7 +99,7 @@ class InstallCase(ZcloneCase):
         self.text = text
         self.version = self.version_of(text)
         write(self.script, text)
-        write(self.library, text.split("# ---------------------------------------------------------------- main")[0])
+        write(self.library, split_at_main(text)[0])
 
     @staticmethod
     def version_of(text):
