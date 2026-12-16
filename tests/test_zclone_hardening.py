@@ -233,6 +233,35 @@ class OneWriter(RegistryCase):
         self.assertFalse(os.path.exists(os.path.join(store, "policy.tmp")))
 
 
+class CleanupSettles(StoreCase):
+    """A cleanup step that fails for a moment after a stop is tried again, and says what it waits for."""
+
+    def flaky_destroy(self, failures):
+        stub = os.path.join(self.bin, "zfs")
+        with open(stub) as handle:
+            body = handle.read()
+        write(os.path.join(self.fx, "destroy_failures"), str(failures))
+        write(stub, body.replace('case "$1" in', '''n="$(cat "$FX/destroy_failures")"
+if [ "$1" = destroy ] && [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FX/destroy_failures"; echo "dataset is busy" >&2; exit 1; fi
+case "$1" in''', 1))
+
+    def test_the_one_shot_snapshot_of_a_failed_bundle_is_removed_once_free(self):
+        self.flaky_destroy(3)
+        write(os.path.join(self.fx, "send_mode"), "fail")
+        done = self.run_zclone("create-bundle", self.store, "--keep", "4")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("Waiting up to 15 s for snapshot 'zroot@bundle-", done.stdout)
+        with open(os.path.join(self.fx, "snaps")) as handle:
+            self.assertEqual(handle.read().strip(), "", "the one-shot snapshot was left")
+        self.assertEqual(sorted(os.listdir(self.bundles)), self.before)
+
+    def test_settle_gives_up_after_its_time_and_returns_failure(self):
+        done = self.harness('SETTLE_SECONDS=2; n=0; busy() { n=$((n + 1)); return 1; }; '
+                            'settle "the thing" busy || echo "gave up after $n tries"')
+        self.assertIn("Waiting up to 2 s for the thing", done.stdout)
+        self.assertIn("gave up after 3 tries", done.stdout)
+
+
 def subprocess_label(case, label):
     done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,
                            label], capture_output=True, text=True, env=case.env(), timeout=60)

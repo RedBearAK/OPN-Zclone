@@ -211,6 +211,7 @@ MIN_TARGET_BYTES=12884901888       # 12 GiB; enough for data, 2 GiB swap and hea
 SWAP_BYTES_LARGE=8589934592        # 8 GiB swap on targets of SWAP_LARGE_FROM bytes and up
 SWAP_BYTES_SMALL=2147483648        # 2 GiB swap on smaller targets (USB sticks)
 SWAP_LARGE_FROM=34359738368        # 32 GiB
+SETTLE_SECONDS=15                  # how long a cleanup step is tried again (settle)
 WIPE_STEP_MIB=64                   # wipe-drive writes this much per dd, and reports between them
 WIPE_REPORT_SECONDS=30             # how often wipe-drive says how far it is
 WIPE_SAMPLES=64                    # 1 MiB samples wipe-drive reads back, spread over the drive
@@ -251,6 +252,25 @@ STEP="startup"
 AUTOMOUNTED=0
 step() {
 	STEP="$*"
+}
+
+# Run a cleanup command ($2 and on) that can fail for a moment after a
+# stop: a zfs destroy, zpool export or umount while the run's own zfs send,
+# receive or sha256 is still ending (seen on FreeBSD after a hangup). One
+# try; when it fails, says what it waits for and tries again once a second
+# for up to SETTLE_SECONDS. $1 names the thing in that message. Returns
+# the last try's status; its error output is discarded.
+settle() {
+	st_what="$1"; shift
+	"$@" 2>/dev/null && return 0
+	msg "Waiting up to ${SETTLE_SECONDS} s for ${st_what} to be free (a program of this run may still be ending)..."
+	st_n=0
+	while [ "$st_n" -lt "${SETTLE_SECONDS}" ]; do
+		sleep 1
+		st_n=$((st_n + 1))
+		"$@" 2>/dev/null && return 0
+	done
+	return 1
 }
 
 on_exit() {
@@ -297,7 +317,8 @@ on_exit() {
 	# commands that import refuse to start while a clone pool is imported)
 	# and never the running system's.
 	if [ -n "${IMPORTED_POOL:-}" ] && [ "${IMPORTED_POOL}" != "${POOL}" ] && zpool list -H -o name "${IMPORTED_POOL}" >/dev/null 2>&1; then
-		if zpool export "${IMPORTED_POOL}" 2>/dev/null; then
+		msg "Exporting ${IMPORTED_POOL}, which this run had imported. If its drive was pulled out, this does not end and cannot be stopped: then restart the firewall without that drive."
+		if settle "pool '${IMPORTED_POOL}'" zpool export "${IMPORTED_POOL}"; then
 			log "exported ${IMPORTED_POOL}, which this run had imported"
 		else
 			msg "NOTE: ${IMPORTED_POOL} could not be exported; run 'opn-zclone cleanup-clone'."
@@ -313,7 +334,7 @@ on_exit() {
 		log "removed incomplete bundle ${BUNDLE_DIR}"
 	fi
 	if [ -n "${ONESHOT_SNAP:-}" ] && zfs list -H -o name -t snapshot "${ONESHOT_SNAP}" >/dev/null 2>&1; then
-		if zfs destroy -r "${ONESHOT_SNAP}" 2>/dev/null; then
+		if settle "snapshot '${ONESHOT_SNAP}'" zfs destroy -r "${ONESHOT_SNAP}"; then
 			log "removed one-shot snapshot ${ONESHOT_SNAP} left by the failed run"
 		else
 			log "could not remove one-shot snapshot ${ONESHOT_SNAP}; remove it with: zfs destroy -r ${ONESHOT_SNAP}"
@@ -322,7 +343,7 @@ on_exit() {
 	fi
 	store_release
 	# wipe-drive: what a stop leaves on the drive, and the store it mounted.
-	[ "${WIPE_MOUNTED:-0}" -eq 0 ] || umount "${STORE_MNT}" 2>/dev/null || true
+	[ "${WIPE_MOUNTED:-0}" -eq 0 ] || settle "'${STORE_MNT}'" umount "${STORE_MNT}" || true
 	if [ -n "${WIPE_DISK:-}" ] && [ -n "${SIGNAL_NAME:-}" ]; then
 		if [ -z "${WIPE_FIRST_WHAT:-}" ]; then ox_wipe="it was written from its start; the rest was not, and data remains there"
 		elif [ "${WIPE_FIRST_DONE:-0}" -eq 1 ]; then ox_wipe="${WIPE_FIRST_WHAT} were overwritten; the rest was not, and older copies may remain there"
@@ -3242,7 +3263,7 @@ store_automount() {
 store_release() {
 	[ "${AUTOMOUNTED:-0}" -eq 1 ] || return 0
 	sync
-	umount "${STORE_MNT}" && msg "Unmounted ${STORE_MNT}; the store drive can be unplugged." || msg "WARNING: could not unmount ${STORE_MNT}; run 'opn-zclone umount-store' before unplugging."
+	settle "'${STORE_MNT}'" umount "${STORE_MNT}" && msg "Unmounted ${STORE_MNT}; the store drive can be unplugged." || msg "WARNING: could not unmount ${STORE_MNT}; run 'opn-zclone umount-store' before unplugging."
 	AUTOMOUNTED=0
 }
 
