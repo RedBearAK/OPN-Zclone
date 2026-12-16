@@ -78,14 +78,14 @@ opn-zclone list-drives
 1. While still running from the clone, run:
 
    ```
-   opn-zclone make-primary
+   opn-zclone create-primary
    ```
 
 2. Choose the internal drive. The command shows what is on it. Because it holds a system, you type the drive's name first and then `zroot`. **This erases the old system on it.**
 3. Wait for `MATCH`. If it says anything else, keep running from the clone.
 4. Shut down, unplug the clone, and start the firewall.
 
-This needs version 20261215.6 or newer on the clone itself, which has the version from its last refresh. Check with `opn-zclone version`, and run `opn-zclone update` if it is older. Older versions refuse to overwrite the old internal drive.
+This needs version 20261215.6 or newer on the clone itself, which has the version from its last refresh. Check with `opn-zclone version`, and run `opn-zclone update` if it is older. Older versions refuse to overwrite the old internal drive. On 20261215.6 the command is still called `make-primary`.
 
 ## Choosing what to make
 
@@ -179,10 +179,10 @@ Yes. Every command unmounts what it used before it ends, with one exception: a s
 
 | After | Unplug it? | Can it stay attached through a restart? |
 |---|---|---|
-| `register-clone`, `run-clone`, `verify-clone` | Yes, do it right away | No |
-| `create-bundle`, `init-store` | If you like | Yes |
+| `create-clone`, `refresh-clone`, `verify-clone` | Yes, do it right away | No |
+| `create-bundle`, `create-store` | If you like | Yes |
 | `restore-bundle` (makes a clone) | Yes, unless you are about to start from it | No |
-| `make-primary` | Unplug the clone you started from, after shutting down | The new drive stays in |
+| `create-primary` | Unplug the clone you started from, after shutting down | The new drive stays in |
 
 If a command ends with an error, read its last lines before you unplug anything.
 
@@ -202,7 +202,7 @@ There is a second risk that the guard can't remove: the firmware may choose to s
 
 Your running system isn't damaged. It is only read during a copy, apart from a few snapshots and records the tool keeps.
 
-- **A clone:** don't rely on it until a run has finished with `MATCH`. Plug it in and run `opn-zclone run-clone` again. It carries on from the last complete copy, or offers to rebuild the clone if it has to. That works for a first copy too. If it doesn't know the drive, the run stopped very early: set the drive up again with `register-clone`.
+- **A clone:** don't rely on it until a run has finished with `MATCH`. Plug it in and run `opn-zclone refresh-clone` again. It carries on from the last complete copy, or offers to rebuild the clone if it has to. That works for a first copy too. If it doesn't know the drive, the run stopped very early: set the drive up again with `create-clone`.
 - **A bundle:** make a new one with `opn-zclone create-bundle`. An unfinished bundle can't be restored by mistake. `opn-zclone list-bundles` shows it separately, with how to delete it, because it still takes up space.
 - **A restore:** run it again. The drive can't be used until it has finished.
 
@@ -214,7 +214,7 @@ opn-zclone cleanup-clone
 
 If a command hangs because the drive was pulled out while it was in use, restart the firewall with that drive unplugged.
 
-A power failure during `create-bundle` or `make-primary` can also leave a snapshot on the firewall, which goes on using space. Nothing else is wrong with it. To look for one:
+A power failure during `create-bundle` or `create-primary` can also leave a snapshot on the firewall, which goes on using space. Nothing else is wrong with it. To look for one:
 
 ```
 zfs list -t snapshot | grep -E '@(bundle|primary)-'
@@ -239,7 +239,7 @@ Choose a time when the network can be down for some minutes.
 3. Check that your network works.
 4. Shut down, unplug the clone, and start the firewall as usual.
 
-Anything that changes while it runs from the clone stays on the clone. The next `opn-zclone run-clone` puts it back in step with the firewall.
+Anything that changes while it runs from the clone stays on the clone. The next `opn-zclone refresh-clone` puts it back in step with the firewall.
 
 ### Why does it want to rebuild my clone from scratch?
 
@@ -254,7 +254,9 @@ Anyone who gets hold of it, unless it is an encrypted bundle.
 > [!WARNING]
 > A clone, or a bundle that isn't encrypted, contains all the same secrets as the firewall it was made from: the configuration, passwords and password hashes, VPN keys and certificates. Keep it where you would keep a key to your house.
 >
-> Before you give the drive away or throw it out, overwrite or destroy it. `wipe-store` and `unregister-clone --wipe` only make a drive ready for reuse: the data can still be recovered afterwards.
+> Before you give the drive away or throw it out, overwrite it with `opn-zclone wipe-drive` (`forget-clone --wipe` for a clone), or destroy it. That writes zeros over every sector and stops ordinary recovery. USB sticks and SSDs keep spare areas that no overwrite reaches: for complete certainty, destroy the drive, or encrypt bundles from the start (`create-bundle --encrypt`).
+>
+> `clear-drive` and `forget-clone --clear` only make a drive ready for reuse, in seconds: the data can still be recovered afterwards.
 
 `opn-zclone` can't encrypt a clone.
 

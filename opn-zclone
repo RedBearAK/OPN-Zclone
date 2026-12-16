@@ -15,288 +15,78 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Clone drives (a bootable ZFS copy on an attached drive; DISCONNECT after use)
-#   register-clone [LABEL] [daN]   one-time, destructive setup of a new clone drive
-#   run-clone [daN]                refresh a registered clone (incremental); 'run' works too.
-#                                  A drive that shares no complete snapshot with this system
-#                                  (made by restore-bundle, or its snapshots destroyed here)
-#                                  is rebuilt from scratch instead, once its label is typed
-#   unregister-clone [--wipe] [LABEL]
-#                                  forget a drive; --wipe also erases it if attached
-#   make-primary [daN]             one-shot copy with stock naming (pool zroot, labels
-#                                  efiboot0/gptboot0/swap0/zfs0) for a drive that will
-#                                  become the permanent internal disk; only when booted
-#                                  from a clone
-#   verify-clone [daN]             compare a registered clone with this system as it was
-#                                  when its last copy was checked (else with the newest
-#                                  snapshot both share), read from the drive (pool
-#                                  imported read-only, its snapshots read back with zfs
-#                                  send); changes nothing. register-clone, run-clone and
-#                                  make-primary print the same report after each copy,
-#                                  having scrubbed the clone first; a clone that differs
-#                                  ends the run with exit 1
-#   cleanup-clone                  unmount/export a clone pool left imported by an
-#                                  interrupted run
-#
-# Bundles (a restorable copy as files on an ordinary filesystem)
-#   create-bundle [STORE] [--encrypt | --recipient AGEKEY] [--keep N|all]
-#                 [--auto-prune] [--group NAME]
-#                                  write a self-contained copy of the running system to
-#                                  STORE/zclone-bundles/ (default: the mounted store).
-#                                  No ZFS pool is involved, so the medium can stay
-#                                  attached. --encrypt (age passphrase) or --recipient
-#                                  (age public key, unattended) encrypts the stream.
-#                                  --keep N then deletes this system's oldest bundles
-#                                  beyond N (default: the store's set-keep policy;
-#                                  'all' prunes nothing). --auto-prune deletes this
-#                                  system's oldest bundles, never its newest, when the
-#                                  store lacks room for the new one; without it you
-#                                  are asked, or the run fails if nobody can answer.
-#                                  Each bundle is a full copy; there is no incremental
-#                                  refresh
-#   list-bundles [STORE]           bundles in a store, newest first, with the policy
-#   prune-bundles [STORE] [N]      delete this system's oldest bundles beyond N
-#                                  (default: the store's policy)
-#   set-keep N|all [STORE]         record in the store how many bundles of each system
-#                                  create-bundle keeps ('all' removes the policy)
-#   restore-bundle [STORE|BUNDLE] [daN] [--identity FILE] [--stock]
-#                                  turn a bundle into a bootable clone drive; with a
-#                                  store (default: the mounted one) pick from a menu.
-#                                  --stock gives stock naming, like make-primary
-#   rescue [STORE|BUNDLE] [DISK] [--identity FILE]
-#                                  from OPNsense's installer image, when the firewall's
-#                                  drive died: restore a bundle onto a drive as the
-#                                  system (pool zroot, stock labels), then read it back
-#                                  and check it. Start the image, log in as root, take
-#                                  the shell (8), then:
-#                                    mount -o ro /dev/gpt/zclone-store /mnt
-#                                    sh /mnt/opn-zclone rescue
-#                                  Never offers the stick it started from, the store, the
-#                                  drive with this script, or a drive in use. create-bundle
-#                                  keeps this script (and, for an encrypted bundle, age)
-#                                  at the top of the store for it; init-store puts the
-#                                  script there too
-#
-#   make-primary, restore-bundle --stock and rescue may erase a drive that
-#   holds a system (a pool named zroot or the stock labels, such as the old
-#   internal drive) or another ZFS pool: they say what it holds (size,
-#   pool, version, when last used) and ask for the drive's name to be
-#   typed before the usual question. make-primary and restore-bundle
-#   --stock refuse while another drive holds a pool named zroot or a stock
-#   label (efiboot1 and the others of a mirror too). rescue does not
-#   refuse, since that drive may be failing built-in storage: it names
-#   each such drive before the questions and again at the end, and says
-#   that the firewall must not be started with it attached (disconnect
-#   it, or erase it, with the command it prints, or switch it off in the
-#   BIOS).
-#
-#   Bundles are grouped by system, not hostname: the FreeBSD host UUID
-#   (kern.hostuuid). FreeBSD's rc.d/hostid reads it from /etc/hostid; when
-#   that file is missing (the first boot of an install) it takes the
-#   firmware's SMBIOS UUID, unless that is malformed or on rc.d/hostid's
-#   short list of known placeholders, and a random UUID only then.
-#   rc.d/hostid_save writes it to /etc/hostid, which every clone, restore
-#   and drive swap of a system carries with it. Two boards whose firmware
-#   reports the same UUID (a placeholder the list does not know) thus get
-#   the same host UUID even when installed separately, share a group, and
-#   can prune each other's bundles in a shared store. --group NAME
-#   overrides the key for one run; given on every run of one of them, it
-#   keeps the two apart. Pruning only ever touches the running system's
-#   group.
-#
-#   The manifest is plain text even when the stream is encrypted: whoever
-#   can read a bundle sees the host name, the host and SMBIOS UUIDs, the
-#   SMBIOS serial number and the source disk's identity (its serial).
-#
-# Bundle store (a UFS drive that holds bundles)
-#   init-store [daN]               format a drive as a bundle store (destructive)
-#   mount-store | umount-store     mount the store at /mnt/zclone-store, or release it
-#   store-status                   which store drive is attached and where it is mounted
-#   wipe-store [daN]               unmount and erase a store drive so it can be reused
-#
-# Whole system
-#   list-drives                    every attached drive: source, clones, store, blanks,
-#                                  and whether each says it is removable or fixed
-#   status                         registry, last runs, snapshots, imported pools, guard
-#   install-guard | remove-guard   the boot-time guard that exports any attached clone
-#                                  pool before it can overlay the running system
-#                                  (OPNsense only; refused elsewhere)
-#   changelog                      version history
-#   version | --version            script version
-#
-# Install and update (the script installs itself; nothing checks or updates by itself)
-#   install                        put this file at /usr/local/sbin/opn-zclone (root's,
-#                                  0755) and, on OPNsense, the boot guard and the configd
-#                                  action that a cron job can name. Asks nothing, touches
-#                                  no drive, can be run again. An action file changed by
-#                                  hand is left as it is. First install, as root:
-#                                    fetch -o /tmp/opn-zclone https://github.com/RedBearAK/OPN-Zclone/releases/latest/download/opn-zclone && sh /tmp/opn-zclone install
-#   update [FILE]                  download the newest release (or take FILE, for a
-#                                  system without internet), check that it is whole,
-#                                  show what changed, and once 'yes' is typed let it
-#                                  install itself; the replaced version is kept.
-#                                  Releases are not signed: the checksum only catches
-#                                  a damaged download
-#   update --check                 only say whether a newer release exists; changes
-#                                  nothing. Exit 0: none, 2: there is one, 1: could
-#                                  not tell (no network, no release, damaged file)
-#   update --undo                  put back the version the last update replaced; the
-#                                  one replaced now is kept in its turn, so a second
-#                                  --undo goes forward again
-#   action-text                    print the configd action file this version installs
-#
-# With no drive or label argument, the clone commands present a numbered
-# list to choose from, and register-clone asks for a name. Labels are
-# zclone-NAME, NAME being 1-16 letters or digits you choose (A, B, spare1).
-# Every destructive step requires the label (or 'yes', or 'zroot') typed
-# back exactly.
+# Commands: 'opn-zclone help' lists them, 'opn-zclone help COMMAND'
+# explains one, 'opn-zclone help all' prints everything. The texts are in
+# help_entry below, the one place they are written. Commands renamed in
+# 20261215.7 keep their old names as well (OLD_NAMES, new_name); help
+# does not list those.
 #
 # Version: the VERSION line below (date-based, patch number resets to 0 each day)
 #
 # --- changelog ---
+#   20261215.7  new command names: create-clone, refresh-clone,
+#               forget-clone, create-primary, create-store and
+#               restore-bundle --primary (the old names still work).
+#               opn-zclone alone prints one screen of commands by task;
+#               help COMMAND (or COMMAND --help) explains one command,
+#               help all prints everything; a mistyped command or option
+#               gets only the error, the nearest name and where help is.
+#               PATH starts with the system's folders, and a command checks
+#               every program it needs, naming all missing ones, before it
+#               changes anything. A mount that cannot be traced to a drive
+#               stops only the commands that erase a drive. rescue and
+#               restore-bundle take a lone drive name; restore-bundle
+#               refuses a pool name already imported before its questions;
+#               rescue also names other zroot pools that zpool import sees;
+#               reading an old drive leaves no folder behind; status says
+#               (none) for empty lists; update says a copy was kept only
+#               when one was. wipe-drive overwrites a whole drive with
+#               zeros (the areas in use first) and reads samples back;
+#               clear-drive clears its labels and partition table for
+#               reuse, also from the installer image, where rescue now
+#               names it for an old drive. wipe-store and forget-clone
+#               --wipe really wipe; forget-clone --clear is the quick way.
+#               A DISK must be a whole drive: a partition or a label is
+#               refused, where its name got past the checks before. A
+#               drive with active swap counts as in use
 #   20261215.6  rescue restores a bundle from OPNsense's installer image
-#               onto a drive as the system (pool zroot, stock labels):
-#               it never offers or takes the stick it started from, the
-#               store's or the script's drive, a drive in use, without
-#               media or too small, checks again after the questions,
-#               tests an age key before anything is erased, works around
-#               the image's zfs receive hang (a folder at
-#               /var/run/mountd.pid while it runs), and ends with a
-#               scrub and a check of the boot partitions against the
-#               bundle. create-bundle and init-store keep the script, and
-#               the age an encrypted bundle used, at the top of the
-#               store. make-primary, restore-bundle --stock and rescue
-#               take a drive that holds a system (the old internal zroot
-#               drive) or another ZFS pool after it is described and its
-#               name typed; the drive menus mark such drives. Another
-#               drive with a pool named zroot or a stock label (of any
-#               number, as a mirror has) is refused by make-primary and
-#               restore-bundle --stock, and named by rescue, before the
-#               questions and at the end, with what to do before the
-#               firewall starts. A restored pool gets only
-#               the features in the bundle's features.txt, and a system
-#               without one of them is refused before anything is
-#               erased. restore-bundle shows how far a receive is every
-#               30 s and exports a new pool a failed run leaves imported.
-#               The bundle's README.txt describes rescue first, and its
-#               manual steps no longer hang on the installer image
+#               onto a drive as the system (pool zroot, stock labels): it
+#               never offers the stick it started from, the store's or the
+#               script's drive or a drive in use, tests an age key before
+#               anything is erased, works around the image's zfs receive
+#               hang, and ends with a scrub and a check of the boot
+#               partitions. create-bundle and init-store keep the script
+#               (and age, for an encrypted bundle) at the top of the store.
+#               make-primary, restore-bundle --stock and rescue take a
+#               drive that holds a system or another pool once it is
+#               described and its name typed; another drive with a pool
+#               named zroot or a stock label is refused by the first two
+#               and named by rescue, with what to do before the firewall
+#               starts. A restored pool gets only the bundle's features.
+#               restore-bundle shows how far a receive is every 30 s
 #   20261215.5  register-clone, run-clone and make-primary end with a
-#               report that compares the clone with the snapshot that was
-#               sent, row by row (datasets and their snapshot GUIDs; the
-#               files of the dataset it starts from; OPNsense or FreeBSD
-#               version; config.xml; the EFI partition and legacy boot
-#               code as read from both drives; bootfs; fstab and loader
-#               on its own drive) and a MATCH or DIFFERENT verdict, after
-#               scrubbing the clone and importing it again read-only so
-#               it is read from the drive. A clone that differs, or one
-#               with a read, write or checksum error, ends the run with
-#               exit 1 and result=DIFFERENT in the state file, which says
-#               NOT-VERIFIED until the verification has finished; one
-#               with read errors is told to replace the drive or make
-#               the clone again. The source snapshot is mounted read-only
-#               to be read, so a boot environment that is activated but
-#               not yet started is compared as well.
+#               report that compares the clone, read back from the drive
+#               after a scrub, with the snapshot that was sent (datasets,
+#               files, version, config.xml, boot code, bootfs, fstab) and a
+#               MATCH or DIFFERENT verdict; a clone that differs, or has
+#               read, write or checksum errors, ends the run with exit 1.
 #               verify-clone gives the same report for an attached clone
-#               without changing anything, compared with the source's
-#               rows as kept by its last checked copy (facts-LABEL in the
-#               state folder), so a source that has moved on since (a boot
-#               environment deleted or activated, boot files updated) does
-#               not make a faithful clone differ; without them, with the
-#               live source. A clone that differs only in Files, or in
-#               Files and EFI boot, is told that starting it may be why.
-#               make-primary that did not pass the check says to keep
-#               using the drive the system runs from instead of how to
-#               boot from the new one. The EFI partition is recopied
-#               unless the target's own partition already holds the same
-#               bytes, instead of trusting the hash of the last run
+#               without changing anything
 #   20261215.4  the script installs and updates itself: install puts it
-#               at /usr/local/sbin/opn-zclone and, on OPNsense, the boot
-#               guard and the configd action for a cron job (an action
-#               file changed by hand is kept); update downloads the
-#               newest release, checks its checksum and that it is whole,
+#               in place with, on OPNsense, the boot guard and the configd
+#               action for a cron job (an action file changed by hand is
+#               kept); update downloads the newest release, checks it,
 #               shows the changes and, after 'yes', has the new version
 #               install itself, keeping the replaced one for
-#               update --undo; update --check only reports. action-text
-#               prints the action file. Choosing any but the last bundle
-#               from restore-bundle's list no longer stops the run, and
-#               drives without media (an empty optical drive or card
-#               reader) are left out instead of stopping list-drives
-#   20261215.3  register-clone, make-primary, restore-bundle,
-#               unregister-clone --wipe, init-store, wipe-store and
-#               run-clone (refresh as well as rebuild) check after the
-#               typed confirmation that the disk name still means the
-#               drive that was shown: its ident, sector and media size
-#               and partition table (labels and rawuuids, or none) must
-#               be as they were, or the run stops with nothing changed,
-#               since a drive swapped while the question was open can get
-#               the same daN. The source, in-use, size and stock-label
-#               checks are run again there too. init-store formats and
-#               mounts the drive's own partition, not /dev/gpt/zclone-store,
-#               which may be another store drive that is attached
-#   20261215.2  run-clone no longer fails with "destination has snapshots"
-#               on a drive that shares no complete snapshot with the
-#               running system (one made by restore-bundle, one whose
-#               snapshots were destroyed here, one whose copy stopped
-#               part-way): it says so before anything is changed, and once the drive's label
-#               is typed it makes the pool on partition 4 anew, records the
-#               new pool GUID in the registry and sends a full copy. A
-#               rebuild that stops is taken up again by the next run-clone.
-#               A shared snapshot counts only when, for every dataset of
-#               the source that has it, the clone has it with the same GUID
-#               (on any dataset, so a boot environment switched on either
-#               side is refreshed normally).
-#               A clone that has been booted (never exported, so "in use
-#               from another system") is imported with -f, after a line
-#               that says so; other import refusals stand. run-clone,
-#               register-clone and make-primary export the clone pool they
-#               imported when they fail or are interrupted (restore-bundle
-#               still leaves its new pool to cleanup-clone)
-#   20261215.1  when both stages of a send, encryption or restore pipe
-#               stop, the error says both stopped instead of blaming one;
-#               Ctrl+C, TERM and HUP end a run through the same cleanup
-#               as a failure (unfinished bundle and one-shot snapshot
-#               removed; exit 130, 143, 129), and list-bundles names
-#               unfinished bundle directories; a swap entry ending in .eli
-#               keeps its .eli on clones, make-primary and restores, so
-#               the swap stays encrypted. The boot guard and the messages
-#               about OPNsense's import of every pool at boot apply only
-#               on OPNsense (found by /usr/local/sbin/opnsense-version);
-#               elsewhere install-guard refuses, and plain FreeBSD is
-#               untested. Comments are general statements; the changelog
-#               starts at 20261204.0, older entries are left out. The
-#               command is now opn-zclone; drives, pools, labels, the
-#               store, state, manifest keys and the syslog tag keep the
-#               zclone name, and bundles carry a copy named opn-zclone
-#               (older ones, with a copy named zclone, still verify). The
-#               guard (version 2) names opn-zclone install-guard
-#   20261215.0  create-bundle ends with an error, before the manifest and
-#               before any pruning, when zfs send or age fails, so a
-#               truncated stream is no longer checksummed, reported as
-#               written and followed by the pruning of good bundles;
-#               make-primary, run-clone and restore-bundle notice a failed
-#               send or age -d as well. SHA256 is written under a temporary
-#               name and renamed last, and a directory without it is not a
-#               bundle; verification refuses a list that does not name the
-#               manifest, the stream and the boot files. Bundle directories
-#               are 0700 and their files unreadable by others, zclone-bundles
-#               0700 where the filesystem allows. Swap is sized in bytes and
-#               converted with the target's sector size (a 4096-byte-sector
-#               drive got 64 GiB). Pool members shown by a GEOM label
-#               (gpt/..., gptid/..., diskid/...) are resolved to their disk
-#               for the source and in-use checks, a member that cannot be
-#               resolved makes the destructive commands refuse, and disk
-#               names are matched whole (da1 is not da10). help shows the
-#               script's VERSION
-#   20261204.0  list-drives and the drive pickers show whether a drive
-#               reports itself as removable or fixed (camcontrol inquiry),
-#               with a note when a clone drive is fixed: firmware treats
-#               such a drive like an internal one and may boot from it
+#               update --undo; update --check only reports. Drives without
+#               media are left out of list-drives
+#   Older history is in the project's Git history and release pages.
 # --- end changelog ---
 #
 # Design notes
 #
 # Identity: every command that writes to a drive is gated on a GPT label
-# that only register-clone and restore-bundle create, plus the partition
+# that only create-clone and restore-bundle create, plus the partition
 # rawuuid and the clone pool GUID recorded at registration. Each clone's pool is named
 # after its label (zclone-A, zclone-B), so zpool list always says which
 # drive is booted. A drive can be swapped while a question is open and the
@@ -314,7 +104,7 @@
 # part of the system, so every clone carries it and the reverse case
 # (booted from a clone with the internal drive present) is covered too.
 #
-# Refresh and rebuild: run-clone first imports the clone pool read-only,
+# Refresh and rebuild: refresh-clone first imports the clone pool read-only,
 # which writes nothing to the drive, and looks for the newest label
 # snapshot that the clone holds for every dataset of the source that has
 # it: same name and GUID, on any dataset of the clone. A boot environment
@@ -328,7 +118,7 @@
 # made anew once the label is typed. A file STATE_DIR/rebuild-LABEL marks
 # the rebuild from before the old pool is erased until the new GUID is in
 # the registry, which is rewritten whole under a temporary name and
-# renamed; while it is there, run-clone offers the rebuild again. The
+# renamed; while it is there, refresh-clone offers the rebuild again. The
 # file holds the drive's rawuuid; one for another drive is removed.
 # A clone that has been booted was never exported, so it is imported with
 # -f (import_clone says why that is safe there); the incremental receive
@@ -380,7 +170,14 @@
 #
 set -eu
 
-VERSION="20261215.6"
+# The system's own programs come first, then whatever the caller had: the
+# installer image, cron and configd each start this with another PATH, and
+# rescue may be given age in a folder put in front ('PATH=/tmp:$PATH').
+STD_PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin"
+PATH="${STD_PATH}${PATH:+:${PATH}}"
+export PATH
+
+VERSION="20261215.7"
 
 # Constants. Nothing here identifies the source; that is discovered at
 # run time by detect_source below.
@@ -414,8 +211,12 @@ MIN_TARGET_BYTES=12884901888       # 12 GiB; enough for data, 2 GiB swap and hea
 SWAP_BYTES_LARGE=8589934592        # 8 GiB swap on targets of SWAP_LARGE_FROM bytes and up
 SWAP_BYTES_SMALL=2147483648        # 2 GiB swap on smaller targets (USB sticks)
 SWAP_LARGE_FROM=34359738368        # 32 GiB
+WIPE_STEP_MIB=64                   # wipe-drive writes this much per dd, and reports between them
+WIPE_REPORT_SECONDS=30             # how often wipe-drive says how far it is
+WIPE_SAMPLES=64                    # 1 MiB samples wipe-drive reads back, spread over the drive
+WIPE_LIMIT_TEXT="USB sticks and SSDs keep spare areas that no overwrite reaches: this stops ordinary recovery; for complete certainty destroy the drive, or encrypt bundles from the start (create-bundle --encrypt)."
 
-# Stock naming used by make-primary and restore-bundle --stock, matching a
+# Stock naming used by create-primary and restore-bundle --primary, matching a
 # fresh OPNsense/bsdinstall ZFS install (except that swap is referenced by label, not raw device).
 STOCK_POOL="zroot"
 STOCK_EFI="efiboot0"
@@ -486,6 +287,7 @@ on_exit() {
 	# (the pool itself is exported below as IMPORTED_POOL).
 	[ -z "${RECV_STATUS_PID:-}" ] || kill "${RECV_STATUS_PID}" 2>/dev/null || true
 	[ -z "${LOOK_MNT:-}" ] || umount "${LOOK_MNT}" 2>/dev/null || true
+	LOOK_PENDING="${LOOK_DIR:-}"
 	# A clone pool this run imported or created is exported again, which
 	# also unmounts its datasets. It is never one imported at boot (the
 	# commands that import refuse to start while a clone pool is imported)
@@ -499,6 +301,9 @@ on_exit() {
 	elif [ "$ox_failed" -eq 1 ] && [ "${NO_POOL_WORK:-0}" -eq 0 ]; then
 		msg "NOTE: if a clone pool is still imported, run 'opn-zclone cleanup-clone'."
 	fi
+	# pool_version's folders, once nothing is mounted or imported there
+	# (rmdir removes only an empty folder).
+	[ -z "${LOOK_PENDING:-}" ] || rmdir "${LOOK_PENDING}/root" "${LOOK_PENDING}" 2>/dev/null || true
 	if [ -n "${BUNDLE_DIR:-}" ] && [ -d "${BUNDLE_DIR}" ] && [ ! -f "${BUNDLE_DIR}/SHA256" ]; then
 		rm -rf "${BUNDLE_DIR}"
 		log "removed incomplete bundle ${BUNDLE_DIR}"
@@ -512,6 +317,15 @@ on_exit() {
 		fi
 	fi
 	store_release
+	# wipe-drive: what a stop leaves on the drive, and the store it mounted.
+	[ "${WIPE_MOUNTED:-0}" -eq 0 ] || umount "${STORE_MNT}" 2>/dev/null || true
+	if [ -n "${WIPE_DISK:-}" ] && [ -n "${SIGNAL_NAME:-}" ]; then
+		if [ -z "${WIPE_FIRST_WHAT:-}" ]; then ox_wipe="it was written from its start; the rest was not, and data remains there"
+		elif [ "${WIPE_FIRST_DONE:-0}" -eq 1 ]; then ox_wipe="${WIPE_FIRST_WHAT} were overwritten; the rest was not, and older copies may remain there"
+		else ox_wipe="${WIPE_FIRST_WHAT} were not yet all overwritten; the rest was not, and older copies may remain there"; fi
+		msg "NOTE: ${WIPE_DISK} is only partly wiped ($(human_bytes "${WIPE_WRITTEN:-0}") of the drive written): ${ox_wipe}. '${SELF:-opn-zclone} wipe-drive ${WIPE_DISK}' starts again from the beginning."
+		log "wipe-drive: stopped on ${WIPE_DISK} after $(group_digits "${WIPE_WRITTEN:-0}") bytes"
+	fi
 	# rescue: the folder put in place of mountd's pid file goes again.
 	[ "${MOUNTD_MADE:-0}" -eq 0 ] || rmdir "${MOUNTD_PIDFILE}" 2>/dev/null || true
 }
@@ -563,29 +377,635 @@ die() {
 	exit 1
 }
 
+# ---------------------------------------------------------------- help
+
+# The commands, in the order help shows them, by group: "Label|commands".
+# The screen and help all are made from this list and help_entry.
+HELP_GROUPS='Clones|create-clone refresh-clone verify-clone forget-clone create-primary cleanup-clone
+Bundles|create-bundle list-bundles prune-bundles set-keep restore-bundle
+Store drive|create-store mount-store umount-store store-status
+Any drive|list-drives wipe-drive clear-drive
+Drive has died|rescue
+This program|status install update install-guard remove-guard version changelog action-text help'
+
+# Commands that have a line of their own on the first screen; the others
+# are named in another command's line (umount-store in mount-store's).
+HELP_SCREEN_SKIP="cleanup-clone set-keep umount-store remove-guard version changelog action-text help"
+
+# The names commands had up to 20261215.6, with today's name. They work as
+# before and are listed nowhere in help.
+OLD_NAMES="register-clone:create-clone run-clone:refresh-clone run:refresh-clone unregister-clone:forget-clone make-primary:create-primary init-store:create-store unmount-store:umount-store wipe-store:wipe-drive"
+
+# Today's name of command $1 (the name itself when it is not an old one).
+new_name() {
+	for nn_pair in ${OLD_NAMES}; do
+		[ "${nn_pair%%:*}" != "$1" ] || { printf '%s\n' "${nn_pair#*:}"; return 0; }
+	done
+	printf '%s\n' "$1"
+}
+
+# Every command's help: line 1 is its short line on the first screen,
+# line 2 its usage, then what it does, its options, what it erases and
+# an example. help_entry returns 1 for a name that is no command.
+help_entry() {
+	case "$1" in
+	create-clone) cat <<'HELP'
+make a drive a clone of this system (erases it)
+Usage: opn-zclone create-clone [LABEL] [DISK]
+Makes DISK a bootable copy of the running system: partitions it like the
+system drive, makes the pool LABEL on it and copies everything. Then it
+scrubs the clone, reads it back and prints a report that compares it with
+the system: MATCH, or DIFFERENT (exit 1).
+LABEL is zclone-NAME, NAME being 1 to 16 letters or digits (zclone-A,
+zclone-spare1); without it you are asked for a name. Without DISK you pick
+from a list of attached drives, or connect one when asked.
+Erases: everything on DISK, once the label is typed back. The drive must
+not be the system drive, be in use or be too small.
+Disconnect a clone drive after use. On OPNsense the boot guard
+(install-guard) keeps a clone attached at boot from being mounted over
+the running system.
+Example:
+  opn-zclone create-clone zclone-A da1
+HELP
+	;;
+	refresh-clone) cat <<'HELP'
+bring a clone up to date
+Usage: opn-zclone refresh-clone [DISK]
+Copies what changed on this system since the clone's last copy, then
+checks the clone as create-clone does. Without DISK it takes the one clone
+drive attached, or asks which.
+A clone that shares no complete snapshot with this system (one made by
+restore-bundle, or whose snapshots were destroyed here) cannot be
+refreshed: it is rebuilt instead, its pool made anew and all of the system
+copied, once its label is typed. It is not bootable while that runs.
+Erases: nothing on a refresh; on a rebuild, the old copy on the clone.
+Example:
+  opn-zclone refresh-clone da1
+HELP
+	;;
+	verify-clone) cat <<'HELP'
+compare a clone with this system; changes nothing
+Usage: opn-zclone verify-clone [DISK]
+Reads a clone drive (its pool imported read-only) and compares it with
+this system as it was when the clone's last copy was checked, or else
+with the newest snapshot both share. Prints the same report as the
+commands that copy: MATCH, or DIFFERENT (exit 1).
+Erases: nothing.
+Example:
+  opn-zclone verify-clone da1
+HELP
+	;;
+	forget-clone) cat <<'HELP'
+forget a clone (--clear, --wipe: erase it too)
+Usage: opn-zclone forget-clone [--clear | --wipe] [LABEL]
+Takes a clone off the list of clones, with its last-run record and its
+snapshots on this system. The drive keeps its last copy, which still
+boots but is no longer refreshed. Without LABEL you pick from the list.
+  --clear  also clear the drive for reuse, if it is attached, as
+           clear-drive does; its data can still be recovered
+  --wipe   also overwrite all of the drive with zeros, if it is
+           attached, as wipe-drive does
+Erases: nothing without an option; with one, the attached drive, once
+the label is typed back.
+Example:
+  opn-zclone forget-clone zclone-B
+HELP
+	;;
+	create-primary) cat <<'HELP'
+copy this system to a drive that will replace it
+Usage: opn-zclone create-primary [DISK]
+A one-time copy named like a fresh install (pool zroot, labels efiboot0,
+gptboot0, swap0, zfs0), for a drive that becomes the system drive. Only
+while this system runs from a clone, since two pools cannot both be named
+zroot. Checked afterwards like a clone; not added to the list of clones.
+Erases: everything on DISK, once "zroot" is typed back. A drive that holds
+a system or another pool is described first, and its name must be typed
+too. Refused while another drive holds a pool named zroot or a stock
+label (the old system drive, or the other half of a mirror).
+Example:
+  opn-zclone create-primary da1
+HELP
+	;;
+	cleanup-clone) cat <<'HELP'
+release a clone pool a stopped run left imported
+Usage: opn-zclone cleanup-clone
+Unmounts and exports a clone pool that a run imported and could not
+release (a power cut, a killed run). A pool imported at boot and mounted
+over the running system is left alone: shut down, detach the drive, boot.
+Erases: nothing.
+Example:
+  opn-zclone cleanup-clone
+HELP
+	;;
+	create-bundle) cat <<'HELP'
+write a copy of this system to the store drive
+Usage: opn-zclone create-bundle [STORE] [--encrypt | --recipient AGEKEY]
+         [--keep N|all] [--auto-prune] [--group NAME]
+Writes a bundle: a full copy of the running system as files, which
+restore-bundle or rescue turns back into a bootable drive. STORE is a
+folder (an NFS mount, say); without it the store drive is mounted for the
+run. No pool is imported, so the store can stay attached. Every bundle is
+a full copy. A copy of this script (and of age, for an encrypted bundle)
+is kept at the top of the store, for rescue.
+  --encrypt         encrypt with an age passphrase, asked for now
+  --recipient AGEKEY  encrypt to an age public key (works unattended)
+  --keep N|all      then delete this system's oldest bundles beyond N
+                    (default: the store's set-keep; all keeps them all)
+  --auto-prune      when the store is too full, delete this system's
+                    oldest bundles (never its newest) without asking
+  --group NAME      group the bundles under NAME, not the host UUID
+Bundles are grouped by system (its host UUID), and pruning touches only
+the running system's group. Two boards whose firmware reports the same
+UUID share a group; give one of them --group NAME on every run.
+The manifest is plain text even when the stream is encrypted: it shows
+the host name, the UUIDs and the serial number of the system drive.
+Erases: only this system's older bundles, as --keep or --auto-prune say.
+Examples:
+  opn-zclone create-bundle
+  opn-zclone create-bundle --keep 3 --auto-prune
+HELP
+	;;
+	list-bundles) cat <<'HELP'
+list the bundles in a store, newest first
+Usage: opn-zclone list-bundles [STORE]
+Lists each bundle with its system, date and size, marks this system's,
+shows the store's keep policy and names unfinished bundle folders (left
+by a run that was cut off).
+Erases: nothing.
+Example:
+  opn-zclone list-bundles
+HELP
+	;;
+	prune-bundles) cat <<'HELP'
+delete old bundles (set-keep: how many to keep)
+Usage: opn-zclone prune-bundles [STORE] [N]
+Deletes this system's oldest bundles beyond the newest N (default: the
+store's set-keep policy), without asking. Other systems' bundles are
+never touched.
+Erases: this system's bundles beyond the newest N.
+Example:
+  opn-zclone prune-bundles 3
+HELP
+	;;
+	set-keep) cat <<'HELP'
+how many bundles of each system a store keeps
+Usage: opn-zclone set-keep N|all [STORE]
+Records in the store how many bundles of each system create-bundle and
+prune-bundles keep; 'all' removes the policy.
+Erases: nothing now; the next create-bundle or prune-bundles prunes to it.
+Example:
+  opn-zclone set-keep 4
+HELP
+	;;
+	restore-bundle) cat <<'HELP'
+make a bootable drive from a bundle (erases it)
+Usage: opn-zclone restore-bundle [STORE|BUNDLE] [DISK] [--identity FILE]
+         [--primary]
+Turns a bundle into a bootable drive, on a running system. With a store
+(default: the store drive) you pick a bundle from a list. Its checksums
+are checked first. The drive becomes a clone under a name you give; the
+first refresh-clone on it rebuilds it from this system.
+  --identity FILE   the age key, for a bundle encrypted to a recipient
+  --primary         name it like a fresh install (pool zroot, stock
+                    labels), as create-primary does; only while this
+                    system runs from a clone
+Erases: everything on DISK, once the label (or "zroot") is typed back.
+With --primary, a drive that holds a system is described first and its
+name must be typed too, and another drive with a pool named zroot or a
+stock label makes it refuse.
+Examples:
+  opn-zclone restore-bundle
+  opn-zclone restore-bundle --primary da1
+HELP
+	;;
+	rescue) cat <<'HELP'
+restore a bundle as the system (erases a drive)
+Usage: opn-zclone rescue [STORE|BUNDLE] [DISK] [--identity FILE]
+For a firewall whose drive died, with the bundle store and an OPNsense
+installer image of the same release or newer. Start the image, log in as
+root, choose 8 (shell), then:
+  mount -o ro /dev/gpt/zclone-store /mnt
+  sh /mnt/opn-zclone rescue
+It restores a bundle onto a drive as the system (pool zroot, the labels
+of a fresh install), reads the whole pool back and checks the boot
+partitions against the bundle. It never offers the stick it started
+from, the store, the drive with this script, or a drive in use.
+An encrypted bundle needs age: the one on PATH, or the copy create-bundle
+keeps on the store. Without either, put FreeBSD's age in /tmp and run:
+  PATH=/tmp:$PATH sh /mnt/opn-zclone rescue
+  --identity FILE   the age key, for a bundle encrypted to a recipient
+Erases: everything on DISK, once "zroot" is typed back; a drive that holds
+a system is described first and its name must be typed too. Another drive
+that still holds a pool named zroot or the stock labels (the old drive)
+is named before the questions and at the end: do not start the firewall
+with it attached. Disconnect it, erase it with the command rescue prints,
+or switch it off in the BIOS.
+Example:
+  sh /mnt/opn-zclone rescue
+HELP
+	;;
+	create-store) cat <<'HELP'
+format a drive as a bundle store (erases it)
+Usage: opn-zclone create-store [DISK]
+Makes DISK a bundle store: one UFS partition labelled zclone-store,
+mounted at /mnt/zclone-store while a command uses it. Linux can read it
+(read-only), enough to copy bundles off. A README and a copy of this
+script go at its top, for rescue.
+Erases: everything on DISK, once "zclone-store" is typed back.
+Example:
+  opn-zclone create-store da2
+HELP
+	;;
+	mount-store) cat <<'HELP'
+mount the store drive (umount-store releases it)
+Usage: opn-zclone mount-store
+Mounts the store drive at /mnt/zclone-store and leaves it mounted until
+umount-store. The bundle commands mount it for their run by themselves.
+Erases: nothing.
+Example:
+  opn-zclone mount-store
+HELP
+	;;
+	umount-store) cat <<'HELP'
+unmount the store drive so it can be unplugged
+Usage: opn-zclone umount-store
+Erases: nothing.
+Example:
+  opn-zclone umount-store
+HELP
+	;;
+	store-status) cat <<'HELP'
+which store drive is attached, and its bundles
+Usage: opn-zclone store-status
+Names the store drive, its size, where it is mounted, its free space,
+how many bundles it holds and its keep policy.
+Erases: nothing.
+Example:
+  opn-zclone store-status
+HELP
+	;;
+	wipe-drive) cat <<'HELP'
+overwrite a whole drive with zeros (erases it)
+Usage: opn-zclone wipe-drive [DISK]
+Writes zeros over every sector of DISK, so that what it held (a clone, a
+store's bundles, an old system with its settings and keys) cannot be read
+back by ordinary recovery tools. On a store, its bundle files are
+overwritten in place first. Then the ZFS labels and partition table go,
+so that a run stopped later never leaves a drive that looks usable, and
+where it can tell, the areas in use (a pool's allocated space, swap) are
+written before the rest; then samples spread over the drive are read
+back. A line every 30 s says how far it is. Ctrl-C stops it,
+which leaves the drive partly wiped.
+Without DISK you pick from a list. It refuses the running system's
+drive, a member of an imported pool, a drive with a mount or active
+swap, and a clone this system refreshes (forget-clone --wipe does that).
+From the installer image (sh /mnt/opn-zclone wipe-drive) it also refuses
+the drive it was started from and the store.
+USB sticks and SSDs keep spare areas that no overwrite reaches: this
+stops ordinary recovery; for complete certainty destroy the drive, or
+encrypt bundles from the start (create-bundle --encrypt).
+Erases: all of DISK, once "wipe DISK" is typed back (for a drive that
+holds a system, after its name).
+Example:
+  opn-zclone wipe-drive da2
+HELP
+	;;
+	clear-drive) cat <<'HELP'
+clear a drive for reuse; its data stays readable
+Usage: opn-zclone clear-drive [DISK]
+Clears the ZFS labels and the partition table of DISK (and its first and
+last MiB), in seconds, so that it can be used again and no system takes
+it for a pool or a boot drive. The data itself stays on the drive and
+can be recovered with the right tools: wipe-drive overwrites it.
+A failing drive does not stop it: it clears what it can and says what
+it could not. It refuses the same drives as wipe-drive. After rescue,
+it is how a built-in old system drive is cleared, from the installer
+image:
+  sh /mnt/opn-zclone clear-drive nda0
+Erases: the labels and partition table of DISK, once "clear DISK" is
+typed back (for a drive that holds a system, after its name).
+Example:
+  opn-zclone clear-drive da2
+HELP
+	;;
+	list-drives) cat <<'HELP'
+the drives attached, and what each one is
+Usage: opn-zclone list-drives
+Lists the system drive, then every other drive: clones, the store, other
+systems and pools, blank drives, and whether each says it is removable
+or fixed. Firmware may boot from a fixed clone drive instead of the
+system drive.
+Erases: nothing.
+Example:
+  opn-zclone list-drives
+HELP
+	;;
+	status) cat <<'HELP'
+clones, runs, guard (cleanup-clone: after a stop)
+Usage: opn-zclone status
+The list of clones, each clone's last run, the clone snapshots on this
+system, clone pools imported now, the boot guard, and pools that could be
+imported.
+Erases: nothing.
+Example:
+  opn-zclone status
+HELP
+	;;
+	install) cat <<'HELP'
+install this file as the command opn-zclone
+Usage: sh FILE install
+Puts this file at /usr/local/sbin/opn-zclone (root's, mode 0755) and, on
+OPNsense, the boot guard and the configd action a cron job can name
+("opn-zclone: bundle to the store drive"). Asks nothing, touches no
+drive, can be run again. An action file changed by hand is kept.
+Erases: nothing.
+Example (the first install, as root):
+  fetch -o /tmp/opn-zclone https://github.com/RedBearAK/OPN-Zclone/releases/latest/download/opn-zclone
+  sh /tmp/opn-zclone install
+HELP
+	;;
+	update) cat <<'HELP'
+show what a newer release changed, install it
+Usage: opn-zclone update [FILE | --check | --undo]
+Downloads the newest release (or takes FILE, on a system without
+internet), checks that it is whole, shows what changed and, once 'yes' is
+typed, has it install itself. The replaced version is kept. Releases are
+not signed: the checksum only catches a damaged download. Refused while a
+run is active.
+  --check   only say whether a newer release exists; exit 0: none, 2:
+            there is one, 1: could not tell
+  --undo    put back the version the last update replaced; a second
+            --undo goes forward again
+Erases: nothing; the installed script is replaced.
+Examples:
+  opn-zclone update --check
+  opn-zclone update
+HELP
+	;;
+	install-guard) cat <<'HELP'
+install the boot guard (remove-guard removes it)
+Usage: opn-zclone install-guard
+OPNsense imports every pool it finds at boot and mounts its datasets, so
+a clone drive attached at boot is mounted over the running system. The
+guard, an early boot hook, exports every opn-zclone pool but the one that
+holds /. It is part of the system, so every clone carries it. OPNsense
+only; install puts it in place.
+Erases: nothing.
+Example:
+  opn-zclone install-guard
+HELP
+	;;
+	remove-guard) cat <<'HELP'
+remove the boot guard
+Usage: opn-zclone remove-guard
+Erases: nothing but the guard's file.
+Example:
+  opn-zclone remove-guard
+HELP
+	;;
+	version) cat <<'HELP'
+this version (changelog: what changed)
+Usage: opn-zclone version
+Erases: nothing.
+Example:
+  opn-zclone version
+HELP
+	;;
+	changelog) cat <<'HELP'
+what changed in each version
+Usage: opn-zclone changelog
+Erases: nothing.
+Example:
+  opn-zclone changelog
+HELP
+	;;
+	action-text) cat <<'HELP'
+the cron action file this version installs
+Usage: opn-zclone action-text
+Prints the configd action file that install puts in place on OPNsense.
+Erases: nothing.
+Example:
+  opn-zclone action-text
+HELP
+	;;
+	help) cat <<'HELP'
+this list; help COMMAND explains one command
+Usage: opn-zclone help [COMMAND | all]
+Without COMMAND, the list of commands. With one, what it does, its
+options, what it erases and an example (COMMAND --help says the same).
+'help all' prints every command's help.
+Erases: nothing.
+Example:
+  opn-zclone help create-clone
+HELP
+	;;
+	*) return 1 ;;
+	esac
+}
+
+# Every command, one per line, in the order of HELP_GROUPS.
+help_commands() {
+	printf '%s\n' "${HELP_GROUPS}" | cut -d'|' -f2 | tr ' ' '\n'
+}
+
+# The first screen: the commands by group, one short line each, in 23
+# lines of 80 columns, so that the shell's prompt after it fits on a
+# screen of 24.
+help_screen() {
+	msg "opn-zclone ${VERSION}: bootable ZFS copies of this system, and bundles"
+	printf '%s\n' "${HELP_GROUPS}" | while IFS='|' read -r hs_label hs_cmds; do
+		for hs_c in $hs_cmds; do
+			case " ${HELP_SCREEN_SKIP} " in *" ${hs_c} "*) continue ;; esac
+			printf '%-16s%-15s%s\n' "$hs_label" "$hs_c" "$(help_entry "$hs_c" | head -n 1)"
+			hs_label=""
+		done
+	done
+	msg "More: 'opn-zclone help COMMAND', 'opn-zclone help all', version, changelog."
+}
+
+# One command's help: its name and short line, then the rest.
+help_one() {
+	msg "opn-zclone $1: $(help_entry "$1" | head -n 1)"
+	help_entry "$1" | sed '1d'
+}
+
+# Everything: what the words mean, then every command's help by group.
+help_all() {
+	cat <<HELP
+opn-zclone ${VERSION}: bootable ZFS copies of the running system on other
+drives of any size (clones), and copies as files (bundles) that can be
+restored onto a drive, even from OPNsense's installer image.
+
+  clone    a drive with a bootable copy of this system, refreshed in place;
+           its pool is named after its label (zclone-A, zclone-B, ...)
+  bundle   a full copy of this system as files in a store (a UFS drive
+           made by create-store, or any folder)
+  DISK     a drive's name, such as da1 or nda1 (list-drives shows them)
+
+The source is whatever this system started from, so a clone that has
+been started can itself be the source of the next. Commands that take a
+DISK offer a numbered list without one. Every command that erases a drive
+shows the drive first and asks for a word to be typed back exactly (the
+label, "zroot", "zclone-store", "wipe DISK" or "clear DISK"). Where the
+drive is to become or to lose a system (create-primary, restore-bundle
+--primary, rescue, wipe-drive, clear-drive) and holds one already, its
+name is asked for first.
+HELP
+	printf '%s\n' "${HELP_GROUPS}" | while IFS='|' read -r ha_label ha_cmds; do
+		msg ""
+		msg "==== ${ha_label}"
+		for ha_c in $ha_cmds; do
+			msg ""
+			help_one "$ha_c"
+		done
+	done
+}
+
+# Of the words $2, the one nearest to word $1: at most two letters off,
+# and fewer than half of $1; else every word that starts with $1. Prints
+# nothing when none is near.
+closest() {
+	printf '%s\n' $2 | awk -v w="$1" '
+		function dist(a, b,   i, j, la, lb, d, x) {
+			la = length(a); lb = length(b)
+			for (i = 0; i <= la; i++) d[i, 0] = i
+			for (j = 0; j <= lb; j++) d[0, j] = j
+			for (i = 1; i <= la; i++)
+				for (j = 1; j <= lb; j++) {
+					x = d[i - 1, j - 1] + (substr(a, i, 1) != substr(b, j, 1))
+					if (d[i - 1, j] + 1 < x) x = d[i - 1, j] + 1
+					if (d[i, j - 1] + 1 < x) x = d[i, j - 1] + 1
+					if (i > 1 && j > 1 && substr(a, i, 1) == substr(b, j - 1, 1) && substr(a, i - 1, 1) == substr(b, j, 1) && d[i - 2, j - 2] + 1 < x) x = d[i - 2, j - 2] + 1
+					d[i, j] = x
+				}
+			return d[la, lb]
+		}
+		NF {
+			n = dist(w, $1)
+			if (best == "" || n < bn) { best = $1; bn = n }
+			if (length(w) > 1 && index($1, w) == 1) pre = pre " " $1
+		}
+		END {
+			if (best != "" && bn <= 2 && bn * 2 < length(w)) print best
+			else if (pre != "") print substr(pre, 2)
+		}'
+}
+
+# "Did you mean ...?" for word $1 among the words $2 (today's names when
+# they are commands), or nothing.
+did_you_mean() {
+	dy_near=""
+	for dy_w in $(closest "$1" "$2"); do
+		dy_w="$(new_name "$dy_w")"
+		case " ${dy_near} " in *" '${dy_w}' "*) ;; *) dy_near="${dy_near:+${dy_near} }'${dy_w}'" ;; esac
+	done
+	[ -z "$dy_near" ] || msg "Did you mean ${dy_near}?"
+}
+
+# A usage error for command CMD: the error, the nearest option when $2 is
+# a mistyped one, and where its help is; exit 64. Never the whole text.
 usage() {
-	n="$(grep -n '^# --- changelog ---$' "$0" | head -n 1 | cut -d: -f1)"
-	sed -n "2,$((n - 2))p" "$0" | sed -e "s/^# Version: the VERSION line below /# Version: ${VERSION}  /" -e 's/^# \{0,1\}//'
+	{
+		msg "ERROR: ${1:-wrong arguments} for 'opn-zclone ${CMD:-}'"
+		[ -z "${2:-}" ] || did_you_mean "$2" "$(help_entry "${CMD:-}" 2>/dev/null | grep -o -- '--[a-z][a-z-]*' | sort -u)"
+		msg "See 'opn-zclone help ${CMD:-}'."
+	} >&2
 	STEP="done"
 	exit 64
+}
+
+# A name that is no command: the error, the nearest command, where help
+# is; exit 64.
+unknown_command() {
+	{
+		msg "ERROR: unknown command '$1'"
+		did_you_mean "$1" "$(help_commands) $(printf '%s\n' ${OLD_NAMES} | cut -d: -f1)"
+		msg "See 'opn-zclone help' for the list of commands."
+	} >&2
+	STEP="done"
+	exit 64
+}
+
+# help, help COMMAND, help all.
+cmd_help() {
+	STEP="done"
+	case "$#:${1:-}" in
+		0:|1:-h|1:--help) help_screen; exit 0 ;;
+		1:all) help_all; exit 0 ;;
+		1:*)
+			ch_c="$(new_name "$1")"
+			help_entry "$ch_c" >/dev/null || unknown_command "$1"
+			help_one "$ch_c"; exit 0 ;;
+		*) CMD="help"; usage "too many arguments" ;;
+	esac
 }
 
 cmd_changelog() {
 	sed -n '/^# --- changelog ---$/,/^# --- end changelog ---$/p' "$0" | sed '1d;$d' | sed 's/^# \{0,1\}//'
 }
 
+# Not through die, which writes to the log, which only root can.
 need_root() {
-	[ "$(id -u)" -eq 0 ] || die "must run as root"
+	[ "$(id -u)" -eq 0 ] && return 0
+	msg "ERROR: 'opn-zclone ${CMD:-}' must run as root ('opn-zclone help' does not)" >&2
+	STEP="done"
+	exit 1
 }
 
+# The programs each command needs. need_tools checks them all before the
+# command changes anything, and names every one that is missing. age is
+# checked where a stream is encrypted or decrypted, and service by install
+# on OPNsense only; camcontrol (disk_removable) and trim (wipe-drive) are
+# used when present. help, version, changelog and action-text need none.
+TOOLS_BASE="awk sed grep sort cut tr head tail date mkdir rmdir rm mv cp chmod cat wc id logger sysctl mount sleep basename dirname sync"
+TOOLS_DISKS="zpool zfs zdb gpart glabel diskinfo umount swapctl"
+tools_for() {
+	case "$1" in
+		create-clone|refresh-clone|create-primary|verify-clone|restore-bundle|rescue)
+			printf '%s\n' "${TOOLS_BASE} ${TOOLS_DISKS} dd sha256 df find stat mktemp" ;;
+		create-bundle) printf '%s\n' "${TOOLS_BASE} ${TOOLS_DISKS} dd sha256 df du stat hostname" ;;
+		create-store) printf '%s\n' "${TOOLS_BASE} ${TOOLS_DISKS} newfs sha256 hostname" ;;
+		forget-clone|wipe-drive|clear-drive) printf '%s\n' "${TOOLS_BASE} ${TOOLS_DISKS} dd df find mktemp" ;;
+		cleanup-clone|status|list-drives) printf '%s\n' "${TOOLS_BASE} ${TOOLS_DISKS}" ;;
+		mount-store|umount-store|store-status) printf '%s\n' "${TOOLS_BASE} ${TOOLS_DISKS} df du" ;;
+		list-bundles|prune-bundles|set-keep) printf '%s\n' "${TOOLS_BASE} gpart diskinfo umount df du hostname" ;;
+		install) printf '%s\n' "${TOOLS_BASE} install cmp mktemp readlink sh" ;;
+		update) if [ -f "${2:-}" ]; then printf '%s\n' "${TOOLS_BASE} install cmp mktemp sha256 ps sh"
+			else printf '%s\n' "${TOOLS_BASE} install cmp mktemp fetch sha256 ps sh"; fi ;;
+		*) printf '%s\n' "${TOOLS_BASE}" ;;
+	esac
+}
+
+# Stops, before anything is changed, when a program command $1 needs is
+# missing, naming all of them. Not through die, which needs logger.
 need_tools() {
-	for t in zpool zfs gpart diskinfo dd sysctl logger sha256 newfs; do
-		command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"
+	nt_missing=""
+	for nt_t in $(tools_for "$1" "${2:-}"); do
+		command -v "$nt_t" >/dev/null 2>&1 || nt_missing="${nt_missing} ${nt_t}"
 	done
+	[ -n "$nt_missing" ] || return 0
+	msg "ERROR: '$1' needs programs that this system does not have:${nt_missing}. Nothing was changed. (PATH: '${PATH}')" >&2
+	STEP="done"
+	exit 1
 }
 
+# Is $1 a whole drive the kernel lists? A partition (nda0p3), a label
+# (gpt/zfs0) or a slice is not, though /dev holds it too: every refusal
+# compares whole-drive names, so nothing else may pass as a DISK.
 disk_exists() {
-	[ -c "/dev/$1" ]
+	sysctl -n kern.disks 2>/dev/null | tr ' ' '\n' | grep -qxF -- "$1"
+}
+
+# A DISK the user typed: refuses anything but a whole drive, naming the
+# drive a partition or label is on when that can be told. Sets ND to the
+# name without /dev/.
+need_disk() {
+	ND="${1#/dev/}"
+	disk_exists "$ND" && return 0
+	if nd_on="$(member_disk "$ND" 2>/dev/null)" && [ -n "$nd_on" ]; then
+		die "'$1' is not a whole drive: it is a partition or label on ${nd_on}. Commands take a whole drive, as 'opn-zclone list-drives' shows them; nothing was changed"
+	fi
+	die "no such drive: '$1' ('opn-zclone list-drives' shows the drives); nothing was changed"
 }
 
 # "sectorsize mediasize" for a disk.
@@ -636,7 +1056,7 @@ disk_list() {
 # Prompts go to stderr because callers capture stdout.
 wait_for_new_disk() {
 	before="$(disk_list)"
-	msg "Waiting for a USB drive to be connected (Ctrl-C to abort)..." >&2
+	msg "Waiting for a USB drive to be connected, or a card put into a reader (Ctrl-C to abort)..." >&2
 	while :; do
 		sleep 2
 		for n in $(disk_list); do
@@ -931,8 +1351,8 @@ pick_one() {
 	return 0
 }
 
-# Choose a target for register-clone (and make-primary, restore-bundle,
-# init-store): any non-source disk. Sets PICK.
+# Choose a target for create-clone (and create-primary, restore-bundle,
+# create-store): any non-source disk. Sets PICK.
 choose_register_disk() {
 	set -- $(candidate_disks)
 	if [ $# -eq 0 ]; then
@@ -943,7 +1363,7 @@ choose_register_disk() {
 	pick_one "$@" || PICK="$(wait_for_new_disk)"
 }
 
-# Choose a target for run-clone: registered disks only. Sets PICK.
+# Choose a target for refresh-clone: registered disks only. Sets PICK.
 choose_run_disk() {
 	regs=""
 	for d in $(candidate_disks); do
@@ -1078,19 +1498,31 @@ warn_if_no_hook() {
 # ufs/X, diskid/...). Mounts that are not devices (tmpfs, devfs, NFS,
 # unionfs, ZFS datasets) and memory and FUSE devices are not drives. A
 # device that cannot be traced to a disk may be on $1: that counts as
-# mounted, and DHM_UNTRACED names it.
+# mounted, and DHM_UNTRACED names it, unless $2 is "traced", which the
+# commands that erase nothing (refresh-clone's refresh, verify-clone) give:
+# they then look only at the mounts that can be traced.
 disk_has_mounts() {
-	DHM_UNTRACED=""
+	DHM_UNTRACED=""; DHM_SWAP=""
 	mount | awk '{ print $1 }' | grep -qE "^/dev/$1((p|s)[0-9]+[a-h]?)?(\.eli)?\$" && return 0
 	for l in $(gpart show -l "$1" 2>/dev/null | awk '$3 ~ /^[0-9]+$/ { print $4 }'); do
 		[ "$l" = "(null)" ] && continue
 		mount | grep -q "^/dev/gpt/${l} " && return 0
 	done
+	# Active swap counts as in use, as a mount does.
+	for dhm_dev in $(swapctl -l 2>/dev/null | awk '$1 ~ /^\/dev\// { print $1 }'); do
+		case "${dhm_dev#/dev/}" in md[0-9]*) continue ;; esac
+		if dhm_disk="$(member_disk "$dhm_dev" 2>/dev/null)"; then
+			[ "$dhm_disk" != "$1" ] || { DHM_SWAP="${dhm_dev}"; return 0; }
+		elif [ "${2:-}" != traced ]; then
+			DHM_SWAP="${dhm_dev}"; DHM_UNTRACED="${dhm_dev}"
+			return 0
+		fi
+	done
 	for dhm_dev in $(mount | awk '$1 ~ /^\/dev\// { print $1 }'); do
 		case "${dhm_dev#/dev/}" in md[0-9]*|fuse*) continue ;; esac
 		if dhm_disk="$(member_disk "$dhm_dev" 2>/dev/null)"; then
 			[ "$dhm_disk" != "$1" ] || return 0
-		else
+		elif [ "${2:-}" != traced ]; then
 			DHM_UNTRACED="${dhm_dev}"
 			return 0
 		fi
@@ -1100,18 +1532,24 @@ disk_has_mounts() {
 
 # Why disk_has_mounts said yes, as the end of a sentence.
 mounts_text() {
-	if [ -n "${DHM_UNTRACED:-}" ]; then
-		printf "something mounted ('%s') cannot be traced to a drive, so it may be on it\n" "${DHM_UNTRACED}"
+	if [ -n "${DHM_SWAP:-}" ] && [ -n "${DHM_UNTRACED:-}" ]; then
+		printf "active swap ('%s') cannot be traced to a drive, so it may be on it; swapoff releases it\n" "${DHM_SWAP}"
+	elif [ -n "${DHM_SWAP:-}" ]; then
+		printf "it holds active swap ('%s'; swapoff releases it)\n" "${DHM_SWAP}"
+	elif [ -n "${DHM_UNTRACED:-}" ]; then
+		printf "something mounted ('%s') cannot be traced to a drive, so it may be on it; unmount it first\n" "${DHM_UNTRACED}"
 	else
-		printf 'something on it is mounted\n'
+		printf 'something on it is mounted; unmount it first\n'
 	fi
 }
 
+# Refuses disk $1 when it is a store, in a pool or mounted; $2 is passed
+# on to disk_has_mounts ("traced" for a command that erases nothing).
 assert_not_in_use() {
-	[ "$(part_label "$1" 1)" = "${STORE_LABEL}" ] && die "$1 is an opn-zclone bundle store; 'opn-zclone wipe-store $1' erases it for reuse"
+	[ "$(part_label "$1" 1)" = "${STORE_LABEL}" ] && die "$1 is an opn-zclone bundle store; 'opn-zclone clear-drive $1' clears it for reuse"
 	need_pool_disks
 	printf '%s\n' "${POOL_DISKS}" | grep -qxF -- "$1" && die "$1 is a member of an imported pool; refusing"
-	if disk_has_mounts "$1"; then die "$1 cannot be used: $(mounts_text); unmount it first"; fi
+	if disk_has_mounts "$1" "${2:-}"; then die "$1 cannot be used: $(mounts_text)"; fi
 	return 0
 }
 
@@ -1201,16 +1639,17 @@ drive_recheck() {
 
 # Refuses when a disk other than the target $1 holds a pool named zroot
 # or carries a stock label (other_systems), or zpool import sees a pool
-# named zroot that is not the one on $1 (make-primary and restore-bundle
-# --stock would add a second gpt/swap0, a second zroot, and so on; the
+# named zroot that is not the one on $1 (create-primary and restore-bundle
+# --primary would add a second gpt/swap0, a second zroot, and so on; the
 # other half of an old zroot mirror is such a disk too). The target itself
 # may hold the old system: confirm_erase asks twice before it is erased.
 refuse_stock_labels() {
 	other_systems "$1"
 	if [ -n "${OTHER_SYSTEMS}" ]; then
 		set -- "$1" $(printf '%s\n' "${OTHER_SYSTEMS}" | head -n 1)
-		[ "$3" = "-" ] || die "$2 carries stock label $3; remove or wipe that disk first (an old ${STOCK_POOL} drive?)"
-		die "$2 holds a pool named ${STOCK_POOL}; remove or wipe that disk first (an old ${STOCK_POOL} drive, or the other half of its mirror?)"
+		[ "$2" != "-" ] || die "zpool import sees a pool named ${STOCK_POOL} (id $4) that is not on $1; remove that disk first"
+		[ "$3" = "-" ] || die "$2 carries stock label $3; remove that disk, or clear it first ('opn-zclone clear-drive $2'; an old ${STOCK_POOL} drive?)"
+		die "$2 holds a pool named ${STOCK_POOL}; remove that disk, or clear it first ('opn-zclone clear-drive $2'; an old ${STOCK_POOL} drive, or the other half of its mirror?)"
 	fi
 	sl_mine="$(disk_pool "$1" | awk -v p="${STOCK_POOL}" '$1 == p { print $2 }')"
 	for sl_id in $(zpool import 2>/dev/null | awk -v p="${STOCK_POOL}" '$1 == "pool:" { n = $2 } $1 == "id:" && n == p { print $2 }'); do
@@ -1243,22 +1682,48 @@ other_systems() {
 		OTHER_SYSTEMS="${OTHER_SYSTEMS}${os_d} ${os_label:--} ${os_pool:--}
 "
 	done
+	# A pool named zroot that zpool import sees and no disk above showed
+	# (zdb could not read its label): by its disk when a member can be
+	# traced to one, else with "-" for the disk. One on $1, or on a disk
+	# already named, is left out.
+	os_mine="$(disk_pool "$1" | awk '{ print $2 }')"
+	os_found="$(zpool import 2>/dev/null | awk -v p="${STOCK_POOL}" '
+		$1 == "pool:" { n = $2; id = ""; cfg = 0; next }
+		$1 == "id:" { id = $2; if (n == p) print id, "-"; next }
+		$1 == "config:" { cfg = 1; next }
+		cfg && n == p && NF >= 2 && $1 != n && $2 ~ /^(ONLINE|DEGRADED|FAULTED|OFFLINE|UNAVAIL|REMOVED)$/ && $1 !~ /^(mirror|raidz|draid|spare|log|cache|special|dedup)/ { print id, $1 }')" || os_found=""
+	for os_id in $(printf '%s\n' "$os_found" | awk 'NF { print $1 }' | sort -u); do
+		[ "$os_id" != "$os_mine" ] || continue
+		printf '%s' "${OTHER_SYSTEMS}" | awk -v g="$os_id" '$3 == g { f = 1 } END { exit !f }' && continue
+		os_d="-"; os_prov="-"; os_skip=0
+		for os_dev in $(printf '%s\n' "$os_found" | awk -v g="$os_id" '$1 == g && $2 != "-" { print $2 }'); do
+			os_md="$(member_disk "$os_dev" 2>/dev/null)" || continue
+			if [ "$os_md" = "$1" ] || printf '%s' "${OTHER_SYSTEMS}" | awk -v d="$os_md" '$1 == d { f = 1 } END { exit !f }' \
+				|| printf '%s\n' "${RESCUE_KEEP:-}" | awk -F'\t' -v d="$os_md" '$1 == d { f = 1 } END { exit !f }'; then
+				os_skip=1; break
+			fi
+			os_d="$os_md"; os_prov="$os_dev"
+		done
+		[ "$os_skip" -eq 0 ] || continue
+		OTHER_SYSTEMS="${OTHER_SYSTEMS}${os_d} - ${os_id} ${os_prov}
+"
+	done
 }
 
 # For rescue: the drives other_systems found, one line each, indented by
 # $1 (default two spaces), or with $1 = erase the command that erases
-# each (its pool's label, then its partition table). Prints nothing when
+# each (clear-drive, as this script is called). Prints nothing when
 # there are none.
 other_systems_text() {
 	[ -n "${OTHER_SYSTEMS}" ] || return 0
 	printf '%s\n' "${OTHER_SYSTEMS}" | while read -r ot_d ot_label ot_guid ot_prov; do
 		[ -n "$ot_d" ] || continue
-		if [ "${1:-}" = erase ]; then
-			if [ "$ot_guid" = "-" ]; then msg "      gpart destroy -F ${ot_d}"
-			elif [ "$ot_prov" = "$ot_d" ]; then msg "      zpool labelclear -f /dev/${ot_d}"
-			else msg "      zpool labelclear -f /dev/${ot_prov}; gpart destroy -F ${ot_d}"; fi
+		if [ "$ot_d" = "-" ]; then
+			if [ "${1:-}" = erase ]; then msg "      (the pool with id ${ot_guid}: its drive could not be told; 'zpool import' lists its devices)"
+			else msg "${1:-  }a pool named ${STOCK_POOL} (id ${ot_guid}) that 'zpool import' sees, on a drive that could not be told"; fi
 			continue
 		fi
+		if [ "${1:-}" = erase ]; then msg "      sh $0 clear-drive ${ot_d}"; continue; fi
 		ot_what=""
 		[ "$ot_guid" = "-" ] || ot_what="a pool named ${STOCK_POOL}"
 		[ "$ot_label" = "-" ] || ot_what="${ot_what:+${ot_what} and }stock labels (${ot_label} and others)"
@@ -1327,6 +1792,7 @@ pool_version() {
 	esac
 	if zpool export "$2" >/dev/null 2>&1; then
 		IMPORTED_POOL=""
+		rmdir "${LOOK_DIR}/root" "${LOOK_DIR}" 2>/dev/null || true
 	else
 		die "cannot export pool $2 again after reading its version; nothing was changed. 'zpool export $2' undoes the read-only import"
 	fi
@@ -1499,7 +1965,7 @@ clone_snapshot_count() {
 	zfs list -H -o name -t snapshot -r "$1" 2>/dev/null | awk 'END { print NR }'
 }
 
-# run-clone's look at a clone pool before anything is changed: import it
+# refresh-clone's look at a clone pool before anything is changed: import it
 # read-only (nothing is written to the drive), read its snapshots, export
 # it. A stop in between exports it in on_exit. Sets PROBE_BASE to the
 # snapshot an incremental refresh would start from (empty if none) and
@@ -1517,7 +1983,7 @@ probe_clone_pool() {
 # shares no complete snapshot with the source. The partition table, the labels and
 # the rawuuid stay. The marker file is written before the old pool is
 # erased and removed once the registry holds the new GUID, so a run that
-# stops in between leaves a marker that makes the next run-clone offer the
+# stops in between leaves a marker that makes the next refresh-clone offer the
 # rebuild again. Arguments: disk label rawuuid. Sets GUID.
 rebuild_clone_pool() {
 	rb_pending="${STATE_DIR}/rebuild-${2}"
@@ -1878,8 +2344,8 @@ print_report() {
 		pr_text="${pr_text}${4:+ ${4}}"
 		# A drive that gave read, write or checksum errors: the way out.
 		if [ "${VF_READ_ERRORS:-0}" -eq 1 ]; then
-			if [ "$5" = "${STOCK_POOL}" ]; then pr_text="${pr_text} Replace the drive, or run make-primary again."
-			else pr_text="${pr_text} Replace the drive, or erase it and make the clone again: unregister-clone --wipe, then register-clone."; fi
+			if [ "$5" = "${STOCK_POOL}" ]; then pr_text="${pr_text} Replace the drive, or run create-primary again."
+			else pr_text="${pr_text} Replace the drive, or clear it and make the clone again: forget-clone --clear, then create-clone."; fi
 		fi
 		pr_text="${pr_text} Do not rely on this clone."
 	fi
@@ -2097,13 +2563,13 @@ clone_cycle() {
 	step "import ${lbl} (guid ${guid})"
 	import_clone "$guid" "$lbl"
 
-	# A full stream cannot be received over snapshots; run-clone finds
+	# A full stream cannot be received over snapshots; refresh-clone finds
 	# this out before it gets here and offers a rebuild.
 	base="$(common_base_snapshot "$lbl")"
 	if [ -z "$base" ] && [ "$(clone_snapshot_count "$lbl")" -gt 0 ]; then
 		step "export ${lbl}"
 		export_clone "$lbl"
-		die "${lbl} on ${d} holds snapshots but shares no complete snapshot with ${POOL}, so a full copy cannot be received over them; 'opn-zclone run-clone ${d}' offers to rebuild it"
+		die "${lbl} on ${d} holds snapshots but shares no complete snapshot with ${POOL}, so a full copy cannot be received over them; 'opn-zclone refresh-clone ${d}' offers to rebuild it"
 	fi
 
 	step "snapshot ${POOL}@${snap}"
@@ -2171,7 +2637,7 @@ clone_cycle() {
 	else
 		msg "    DISCONNECT ${d} NOW."
 	fi
-	msg "    'opn-zclone run-clone' refreshes it next time; a copy that may stay attached is a bundle ('opn-zclone create-bundle')."
+	msg "    'opn-zclone refresh-clone' refreshes it next time; a copy that may stay attached is a bundle ('opn-zclone create-bundle')."
 	[ "${VERIFY_OK}" -eq 1 ] || die "${lbl} on ${d} is not the same as ${POOL}@${snap} (see the report above)"
 }
 
@@ -2208,7 +2674,7 @@ valid_label() {
 	printf '%s\n' "$1" | grep -qE "^${LABEL_PREFIX}[A-Za-z0-9]{1,16}$"
 }
 
-# Lowest unused single-letter name, for the register-clone prompt's default.
+# Lowest unused single-letter name, for the create-clone prompt's default.
 suggest_name() {
 	for c in A B C D E F G H I J K L M N O P Q R S T U V W X Y Z; do
 		[ "${LABEL_PREFIX}${c}" = "${POOL}" ] && continue
@@ -2231,13 +2697,13 @@ ask_label() {
 
 cmd_register() {
 	# Arguments are optional and may come in either order: a label
-	# (starts with the prefix) and/or a disk name (letters then digits).
+	# (starts with the prefix) and/or a disk name (need_disk checks it).
 	lbl=""; d=""
 	for a; do
 		case "$a" in
-			${LABEL_PREFIX}*) [ -z "$lbl" ] || usage; lbl="$a" ;;
-			[a-z]*[0-9]) [ -z "$d" ] || usage; d="$a" ;;
-			*) die "unrecognised argument: ${a} (expected ${LABEL_PREFIX}NAME or a disk like da0)" ;;
+			${LABEL_PREFIX}*) [ -z "$lbl" ] || usage "too many arguments"; lbl="$a" ;;
+			-*) usage "unknown option '$a'" "$a" ;;
+			*) [ -z "$d" ] || usage "too many arguments"; d="$a" ;;
 		esac
 	done
 	# A label given on the command line is validated up front; otherwise
@@ -2252,18 +2718,18 @@ cmd_register() {
 	fi
 
 	if [ -z "$d" ]; then choose_register_disk; d="${PICK}"; fi
-	disk_exists "$d" || die "no such disk: $d"
+	need_disk "$d"; d="$ND"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
 	assert_not_in_use "$d"
 	assert_geometry_ok "$d"
 
 	# A drive carrying a label that is still in the registry is a clone
-	# in service: that is run-clone, not register-clone. A label that is no
-	# longer registered (after unregister-clone) is fine to overwrite.
+	# in service: that is refresh-clone, not create-clone. A label that is no
+	# longer registered (after forget-clone) is fine to overwrite.
 	existing="$(part_label "$d" 4)"
 	case "$existing" in
 		${LABEL_PREFIX}*)
-			registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; use 'opn-zclone run-clone', or 'opn-zclone unregister-clone' first"
+			registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; use 'opn-zclone refresh-clone', or 'opn-zclone forget-clone' first"
 			msg "Note: ${d} carries label ${existing}, which is no longer registered; it will be overwritten." ;;
 		"${STOCK_ZFS}")
 			msg "Note: ${d} carries the stock label ${STOCK_ZFS}: it looks like a former ${STOCK_POOL} install. It will be overwritten." ;;
@@ -2277,7 +2743,7 @@ cmd_register() {
 		[ "$lbl" != "${POOL}" ] || die "${lbl} is the running source pool's name"
 	fi
 
-	msg "REGISTER will DESTROY everything on ${d} and make it clone ${lbl}."
+	msg "CREATE-CLONE will DESTROY everything on ${d} and make it clone ${lbl}."
 	confirm_exact "$lbl"
 	drive_recheck "$d"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
@@ -2288,7 +2754,7 @@ cmd_register() {
 	# end. Every partition gets a label derived from the clone's label so
 	# the clone's fstab can name its own devices without ambiguity.
 	step "partition ${d}"
-	log "register: erasing ${d} for label ${lbl}"
+	log "create-clone: erasing ${d} for label ${lbl}"
 	partition_target "$d" "${lbl}-efi" "${lbl}-boot" "${lbl}-swap" "${lbl}"
 	uuid="$(part_rawuuid "$d" 4)"
 	[ -n "$uuid" ] || die "could not read rawuuid of ${d}p4 after partitioning"
@@ -2302,7 +2768,7 @@ cmd_register() {
 	mkdir -p "${STATE_DIR}"
 	rm -f "${STATE_DIR}/rebuild-${lbl}" "${STATE_DIR}/facts-${lbl}"    # left by an earlier drive with this label
 	printf '%s|%s|%s|%s|%s|%s\n' "$lbl" "$uuid" "$guid" "$(disk_ident "$d")" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${REGISTRY}"
-	log "register: ${lbl} rawuuid=${uuid} pool_guid=${guid} ident=$(disk_ident "$d")"
+	log "create-clone: ${lbl} rawuuid=${uuid} pool_guid=${guid} ident=$(disk_ident "$d")"
 
 	clone_cycle "$d" "$lbl" "$guid"
 }
@@ -2311,9 +2777,9 @@ cmd_run() {
 	assert_source_ok
 	warn_if_no_hook
 	if [ $# -ge 1 ]; then d="$1"; else choose_run_disk; d="${PICK}"; fi
-	disk_exists "$d" || die "no such disk: $d"
+	need_disk "$d"; d="$ND"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
-	assert_not_in_use "$d"
+	assert_not_in_use "$d" traced
 	assert_geometry_ok "$d"
 
 	identify_clone_disk "$d"
@@ -2340,11 +2806,11 @@ cmd_run() {
 
 	show_drive "$d"
 	if [ -z "$why" ]; then
-		msg "RUN will refresh the clone on ${d} (${lbl}) from the current ${POOL}."
+		msg "REFRESH-CLONE will refresh the clone on ${d} (${lbl}) from the current ${POOL}."
 		confirm_exact "yes"
 		drive_recheck "$d"
 		is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
-		assert_not_in_use "$d"
+		assert_not_in_use "$d" traced
 		clone_cycle "$d" "$lbl" "$guid"
 		return 0
 	fi
@@ -2375,21 +2841,23 @@ cmd_run() {
 
 cmd_unregister() {
 	# Forget a drive. Non-destructive by default: the drive keeps its
-	# label and its last clone (bootable, never refreshed). --wipe also
-	# erases the partition table if the drive is attached.
-	wipe=0
+	# label and its last clone (bootable, never refreshed). With the drive
+	# attached, --clear also clears it for reuse and --wipe overwrites it
+	# (as clear-drive and wipe-drive do).
+	wipe=""
 	lbl=""
 	for a; do
 		case "$a" in
-			--wipe) wipe=1 ;;
-			${LABEL_PREFIX}*) [ -z "$lbl" ] || usage; lbl="$a" ;;
-			*) usage ;;
+			--wipe) [ "$wipe" != clear ] || usage "--clear and --wipe exclude each other"; wipe=wipe ;;
+			--clear) [ "$wipe" != wipe ] || usage "--clear and --wipe exclude each other"; wipe=clear ;;
+			${LABEL_PREFIX}*) [ -z "$lbl" ] || usage "too many arguments"; lbl="$a" ;;
+			*) usage "unknown argument '$a'" "$a" ;;
 		esac
 	done
 	if [ -z "$lbl" ]; then
 		# No label given: list the registry with attachment status and
 		# let the user pick by number. The typed confirmation follows.
-		[ -f "${REGISTRY}" ] && [ -s "${REGISTRY}" ] || die "registry is empty; nothing to unregister"
+		[ -f "${REGISTRY}" ] && [ -s "${REGISTRY}" ] || die "registry is empty; nothing to forget"
 		msg "Registered clone drives:"
 		i=0
 		while IFS='|' read -r rl ru rg ri rs rd; do
@@ -2414,29 +2882,27 @@ cmd_unregister() {
 	for d in $(candidate_disks); do
 		[ "$(part_label "$d" 4)" = "$lbl" ] && [ "$(part_rawuuid "$d" 4)" = "$reg_uuid" ] && present="$d"
 	done
-	[ "$wipe" -eq 0 ] || [ -z "$present" ] || drive_record "$present"
+	[ -z "$wipe" ] || [ -z "$present" ] || show_drive "$present"
 
-	msg "UNREGISTER will forget ${lbl}: registry entry, run record, and its ${POOL} snapshots."
-	if [ "$wipe" -eq 1 ]; then
-		if [ -n "$present" ]; then
-			msg "--wipe: the drive is attached as ${present} and its partition table WILL BE ERASED."
-		else
-			msg "--wipe: the drive is not attached, so nothing on it can be erased now."
-		fi
+	msg "FORGET-CLONE will forget ${lbl}: registry entry, run record, and its ${POOL} snapshots."
+	if [ -n "$wipe" ] && [ -z "$present" ]; then
+		msg "--${wipe}: the drive is not attached, so nothing on it can be erased now."
+	elif [ "$wipe" = clear ]; then
+		msg "--clear: the drive is attached as ${present}; its ZFS labels and partition table WILL BE CLEARED. Its data stays on it and can be recovered with the right tools (--wipe overwrites it)."
+	elif [ "$wipe" = wipe ]; then
+		set -- $(disk_geometry "$present")
+		msg "--wipe: the drive is attached as ${present}; ALL OF IT ($(human_bytes "$2")) WILL BE OVERWRITTEN with zeros, which at 20 MiB/s (a slow USB stick) takes about $(took_text $(($2 / 20971520 + 1)))."
 	else
 		msg "The drive itself is left untouched; it keeps a bootable clone that will not be refreshed."
-		[ -n "$present" ] && msg "(attached as ${present}; use 'opn-zclone unregister-clone --wipe' to erase it instead)"
+		[ -n "$present" ] && msg "(attached as ${present}; 'opn-zclone forget-clone --clear' also clears it for reuse, --wipe overwrites it)"
 	fi
 	confirm_exact "$lbl"
 
-	step "unregister ${lbl}"
-	if [ "$wipe" -eq 1 ] && [ -n "$present" ]; then
+	step "forget ${lbl}"
+	if [ -n "$wipe" ] && [ -n "$present" ]; then
 		drive_recheck "$present"
 		is_source_disk "$present" && die "${present} is a member of ${POOL}; refusing"
 		assert_not_in_use "$present"
-		zpool labelclear -f "/dev/${present}p4" >/dev/null 2>&1 || true
-		gpart destroy -F "$present" >/dev/null
-		log "unregister: wiped partition table on ${present}"
 	fi
 	zfs list -H -o name -t snapshot -d 1 "${POOL}" | sed 's/.*@//' | grep "^${lbl}-[0-9]*$" | while read -r s; do
 		zfs destroy -r "${POOL}@${s}"
@@ -2444,7 +2910,11 @@ cmd_unregister() {
 	grep -v "^${lbl}|" "${REGISTRY}" > "${REGISTRY}.tmp" || true
 	mv "${REGISTRY}.tmp" "${REGISTRY}"
 	rm -f "${STATE_DIR}/state-${lbl}" "${STATE_DIR}/rebuild-${lbl}" "${STATE_DIR}/facts-${lbl}"
-	log "unregister: ${lbl} removed from registry"
+	log "forget-clone: ${lbl} removed from registry"
+	if [ -n "$wipe" ] && [ -n "$present" ]; then
+		SELF="opn-zclone"; NO_POOL_WORK=1
+		erase_drive "$wipe" "$present"
+	fi
 	step "done"
 }
 
@@ -2453,13 +2923,13 @@ cmd_unregister() {
 # itself zroot (two imported pools cannot share a name) and no attached
 # disk carries the stock labels (two gpt/swap0 would be a hazard).
 cmd_primary() {
-	[ $# -le 1 ] || usage
+	[ $# -le 1 ] || usage "too many arguments"
 	assert_source_ok
 	warn_if_no_hook
-	[ "${POOL}" != "${STOCK_POOL}" ] || die "already booted from ${STOCK_POOL}; 'make-primary' is for use while booted from a clone"
+	[ "${POOL}" != "${STOCK_POOL}" ] || die "already booted from ${STOCK_POOL}; 'create-primary' is for use while booted from a clone"
 
 	if [ $# -eq 1 ]; then d="$1"; else choose_register_disk; d="${PICK}"; fi
-	disk_exists "$d" || die "no such disk: $d"
+	need_disk "$d"; d="$ND"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
 	assert_not_in_use "$d"
 	assert_geometry_ok "$d"
@@ -2469,10 +2939,10 @@ cmd_primary() {
 	existing="$(part_label "$d" 4)"
 	case "$existing" in
 		${LABEL_PREFIX}*)
-			registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; unregister it first"
+			registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; forget it first ('opn-zclone forget-clone')"
 			msg "Note: ${d} carries label ${existing}, which is no longer registered; it will be overwritten." ;;
 	esac
-	confirm_erase "$d" "${STOCK_POOL}" "PRIMARY will DESTROY everything on ${d} and make it a stock-named copy of the running system:
+	confirm_erase "$d" "${STOCK_POOL}" "CREATE-PRIMARY will DESTROY everything on ${d} and make it a stock-named copy of the running system:
   pool ${STOCK_POOL}, labels ${STOCK_EFI}/${STOCK_BOOT}/${STOCK_SWAP}/${STOCK_ZFS}, fstab on gpt/${STOCK_EFI} and gpt/${STOCK_SWAP}.
 It is not registered as a clone; boot from it afterwards and it is the new source."
 	drive_recheck "$d"
@@ -2484,7 +2954,7 @@ It is not registered as a clone; boot from it afterwards and it is the new sourc
 	started="$(date '+%Y-%m-%d %H:%M:%S')"
 	t0="$(date +%s)"
 	snap="primary-$(date +%Y%m%d%H%M%S)"
-	log "primary start: opn-zclone ${VERSION} drive=${d} from=${POOL}"
+	log "create-primary start: opn-zclone ${VERSION} drive=${d} from=${POOL}"
 
 	step "partition ${d}"
 	partition_target "$d" "${STOCK_EFI}" "${STOCK_BOOT}" "${STOCK_SWAP}" "${STOCK_ZFS}"
@@ -2532,7 +3002,7 @@ It is not registered as a clone; boot from it afterwards and it is the new sourc
 	ONESHOT_SNAP=""
 	sync
 
-	log "primary complete: drive=${d} pool=${STOCK_POOL} guid=${guid} elapsed=$((t1 - t0))s"
+	log "create-primary complete: drive=${d} pool=${STOCK_POOL} guid=${guid} elapsed=$((t1 - t0))s"
 	step "done"
 	msg ""
 	msg "==> ${d} is now a stock-named copy: pool ${STOCK_POOL}, bootfs ${bfs}, $(human_bytes "$alloc"), copied in $(took_text $((t1 - t0))), checked in ${VF_TOOK}."
@@ -2556,12 +3026,12 @@ It is not registered as a clone; boot from it afterwards and it is the new sourc
 # shares with the running system, reading it from the drive; nothing on
 # either side is changed (the pool is imported read-only).
 cmd_verify() {
-	[ $# -le 1 ] || usage
+	[ $# -le 1 ] || usage "too many arguments"
 	assert_source_ok
 	if [ $# -eq 1 ]; then d="$1"; else choose_run_disk; d="${PICK}"; fi
-	disk_exists "$d" || die "no such disk: $d"
+	need_disk "$d"; d="$ND"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
-	assert_not_in_use "$d"
+	assert_not_in_use "$d" traced
 	identify_clone_disk "$d"
 	lbl="${LBL}"
 	log "verify start: opn-zclone ${VERSION} drive=${d} label=${lbl} pool_guid=${GUID}"
@@ -2583,7 +3053,7 @@ cmd_verify() {
 		snap="$(common_base_snapshot "$lbl")"
 		if [ -z "$snap" ]; then
 			export_clone "$lbl"
-			die "${lbl} on ${d} and ${POOL} share no complete snapshot, so the clone cannot be compared with its source; 'opn-zclone run-clone ${d}' refreshes it"
+			die "${lbl} on ${d} and ${POOL} share no complete snapshot, so the clone cannot be compared with its source; 'opn-zclone refresh-clone ${d}' refreshes it"
 		fi
 		verify_copy "$d" "$lbl" "${GUID}" "$snap" check
 	fi
@@ -2608,7 +3078,7 @@ cmd_hook() {
 		log "hook: removed ${HOOK}"
 		return 0
 	fi
-	[ $# -eq 0 ] || usage
+	[ $# -eq 0 ] || usage "too many arguments"
 	is_opnsense || die "the boot guard is for OPNsense, whose ${RC} imports every pool it finds at boot; this system is not OPNsense ('${OPNSENSE_VERSION_TOOL}' is missing), so nothing was installed"
 	mkdir -p "${HOOK_DIR}"
 	tmp="${HOOK}.tmp.$$"
@@ -2676,7 +3146,7 @@ EOF
 		fi
 	fi
 	msg "The guard is part of the system and travels with every clone made from now on."
-	msg "Existing clones get it on their next 'opn-zclone run-clone'. Verify after a reboot with:"
+	msg "Existing clones get it on their next 'opn-zclone refresh-clone'. Verify after a reboot with:"
 	msg "  zpool list; df /tmp /var/log /var/tmp /home; grep zclone-guard /var/log/system/latest.log"
 }
 
@@ -2736,7 +3206,7 @@ store_release() {
 resolve_store() {
 	st="${1%/}"
 	if [ -z "$st" ]; then
-		store_automount || die "no store given and no bundle store drive is attached; 'opn-zclone init-store' makes one, or give a directory"
+		store_automount || die "no store given and no bundle store drive is attached; 'opn-zclone create-store' makes one, or give a directory"
 		st="${STORE_MNT}"
 	fi
 	[ -d "$st" ] || die "no such directory: ${st}"
@@ -2752,7 +3222,7 @@ resolve_store() {
 		set -- $(df -T "${STOREDIR}" 2>/dev/null | awk 'NR == 2 { print $1, $2 }')
 		fsname="${1:-}"; fst="${2:-}"
 		case "$fst" in
-			msdosfs) die "${STOREDIR} is on FAT (msdosfs), which cannot hold files over 4 GB; use a UFS store ('opn-zclone init-store') or an NFS mount" ;;
+			msdosfs) die "${STOREDIR} is on FAT (msdosfs), which cannot hold files over 4 GB; use a UFS store ('opn-zclone create-store') or an NFS mount" ;;
 		esac
 		case "${POOL:-}" in '') fsname="" ;; esac
 		case "$fsname" in
@@ -2874,12 +3344,12 @@ cmd_bundle() {
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--encrypt) enc="age-passphrase" ;;
-			--recipient) [ $# -ge 2 ] || usage; enc="age-recipient"; recipient="$2"; shift ;;
-			--keep) [ $# -ge 2 ] || usage; keep="$2"; shift; case "$keep" in all) ;; ''|*[!0-9]*|0) die "--keep needs a whole number of 1 or more, or 'all'" ;; esac ;;
+			--recipient) [ $# -ge 2 ] || usage "--recipient needs an age public key"; enc="age-recipient"; recipient="$2"; shift ;;
+			--keep) [ $# -ge 2 ] || usage "--keep needs N or all"; keep="$2"; shift; case "$keep" in all) ;; ''|*[!0-9]*|0) die "--keep needs a whole number of 1 or more, or 'all'" ;; esac ;;
 			--auto-prune) autoprune=1 ;;
-			--group) [ $# -ge 2 ] || usage; GROUP_OVERRIDE="$2"; shift ;;
-			-*) usage ;;
-			*) [ -z "$store" ] || usage; store="$1" ;;
+			--group) [ $# -ge 2 ] || usage "--group needs a NAME"; GROUP_OVERRIDE="$2"; shift ;;
+			-*) usage "unknown option '$1'" "$1" ;;
+			*) [ -z "$store" ] || usage "too many arguments"; store="$1" ;;
 		esac
 		shift
 	done
@@ -3150,8 +3620,8 @@ cmd_set_keep() {
 	store=""; keep=""
 	for a; do
 		case "$a" in
-			all|[0-9]*) [ -z "$keep" ] || usage; keep="$a" ;;
-			*) [ -z "$store" ] || usage; store="$a" ;;
+			all|[0-9]*) [ -z "$keep" ] || usage "too many arguments"; keep="$a" ;;
+			*) [ -z "$store" ] || usage "too many arguments"; store="$a" ;;
 		esac
 	done
 	case "$keep" in all) ;; ''|*[!0-9]*|0) die "set-keep needs a whole number of 1 or more, or 'all'" ;; esac
@@ -3172,8 +3642,8 @@ cmd_prune_bundles() {
 	store=""; keep=""
 	for a; do
 		case "$a" in
-			*[!0-9]*) [ -z "$store" ] || usage; store="$a" ;;
-			*) [ -z "$keep" ] || usage; keep="$a" ;;
+			*[!0-9]*) [ -z "$store" ] || usage "too many arguments"; store="$a" ;;
+			*) [ -z "$keep" ] || usage "too many arguments"; keep="$a" ;;
 		esac
 	done
 	resolve_store "$store"
@@ -3228,7 +3698,7 @@ copied to /usr/local/sbin (or run from here with 'sh ./opn-zclone'):
 That partitions the target, creates a pool, receives the stream, sets the
 boot dataset, rewrites fstab for the new partition labels, writes the EFI
 system partition image and boot code, and exports. The drive then boots
-on its own. With --stock the pool is named zroot with stock labels, which
+on its own. With --primary the pool is named zroot with stock labels, which
 is only allowed while the running system is not itself zroot.
 
 Manual restore on any FreeBSD with ZFS (ESP and boot sizes in sectors
@@ -3262,7 +3732,7 @@ EOF
 }
 
 cmd_bundles() {
-	[ $# -le 1 ] || usage
+	[ $# -le 1 ] || usage "too many arguments"
 	resolve_store "${1:-}"
 	[ -d "${STOREDIR}" ] || die "no ${BUNDLE_SUBDIR} directory under ${1:-${STORE_MNT}}"
 	k="$(policy_get keep)"
@@ -3440,6 +3910,12 @@ restore_write() {
 	zfs destroy -r "$2@${m_snap}" 2>/dev/null || true
 }
 
+# Refuses when a pool named $1 is imported already: a restore makes a new
+# pool of that name. Run before the questions and again after them.
+refuse_imported_pool() {
+	! zpool list -H -o name "$1" >/dev/null 2>&1 || die "a pool named $1 is already imported on this system, and the restore makes a new pool of that name; nothing was changed. 'zpool export $1' releases it"
+}
+
 # Runs in the background while a stream is received into pool $1 on disk
 # $2: every 30 s, how much the pool holds, so the wait is never silent.
 # It says nothing until the pool has grown, so that no line comes while
@@ -3462,13 +3938,16 @@ cmd_restore() {
 	src=""; d=""; identity=""; stock=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
-			--identity) [ $# -ge 2 ] || usage; identity="$2"; shift ;;
-			--stock) stock=1 ;;
-			-*) usage ;;
-			*) if [ -z "$src" ]; then src="$1"; elif [ -z "$d" ]; then d="$1"; else usage; fi ;;
+			--identity) [ $# -ge 2 ] || usage "--identity needs a FILE"; identity="$2"; shift ;;
+			--primary|--stock) stock=1 ;;
+			-*) usage "unknown option '$1'" "$1" ;;
+			*) if [ -z "$src" ]; then src="$1"; elif [ -z "$d" ]; then d="$1"; else usage "too many arguments"; fi ;;
 		esac
 		shift
 	done
+	# A lone drive name is the DISK (the bundle is then picked from the store).
+	if [ -n "$src" ] && [ -z "$d" ] && { [ ! -e "$src" ] || [ -c "$src" ]; } && { disk_exists "${src#/dev/}" || member_disk "$src" >/dev/null 2>&1; }; then d="$src"; src=""; fi
+	[ -z "$d" ] || { need_disk "$d"; d="$ND"; }
 	assert_source_ok
 	warn_if_no_hook
 
@@ -3480,12 +3959,13 @@ cmd_restore() {
 	bundle_features "$b"
 
 	if [ "$stock" -eq 1 ]; then
-		[ "${POOL}" != "${STOCK_POOL}" ] || die "already booted from ${STOCK_POOL}; --stock is for use while booted from a clone"
+		[ "${POOL}" != "${STOCK_POOL}" ] || die "already booted from ${STOCK_POOL}; --primary is for use while booted from a clone"
 		pool="${STOCK_POOL}"; efil="${STOCK_EFI}"; bootl="${STOCK_BOOT}"; swapl="${STOCK_SWAP}"; zfsl="${STOCK_ZFS}"; lbl=""
+		refuse_imported_pool "$pool"
 	fi
 
 	if [ -z "$d" ]; then choose_register_disk; d="${PICK}"; fi
-	disk_exists "$d" || die "no such disk: $d"
+	need_disk "$d"; d="$ND"
 	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
 	assert_not_in_use "$d"
 	assert_geometry_ok "$d" "$m_alloc" "$m_sec"
@@ -3494,7 +3974,7 @@ cmd_restore() {
 	existing="$(part_label "$d" 4)"
 	case "$existing" in
 		${LABEL_PREFIX}*)
-			registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; unregister it first"
+			registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; forget it first ('opn-zclone forget-clone')"
 			msg "Note: ${d} carries label ${existing}, which is no longer registered; it will be overwritten." ;;
 	esac
 	show_drive "$d"
@@ -3505,6 +3985,7 @@ cmd_restore() {
 		registry_lookup "$lbl" >/dev/null 2>&1 && die "label ${lbl} is already registered"
 		[ "$lbl" != "${POOL}" ] || die "${lbl} is the running source pool's name"
 		pool="$lbl"; efil="${lbl}-efi"; bootl="${lbl}-boot"; swapl="${lbl}-swap"; zfsl="$lbl"
+		refuse_imported_pool "$pool"
 		msg "RESTORE will DESTROY everything on ${d} and make it clone ${lbl} from this bundle."
 		confirm_exact "$lbl"
 	else
@@ -3515,6 +3996,7 @@ cmd_restore() {
 	assert_not_in_use "$d"
 	assert_geometry_ok "$d" "$m_alloc" "$m_sec"
 	[ "$stock" -eq 0 ] || refuse_stock_labels "$d"
+	refuse_imported_pool "$pool"
 
 	t0="$(date +%s)"
 	log "restore start: opn-zclone ${VERSION} bundle=${b} drive=${d} pool=${pool}"
@@ -3555,7 +4037,7 @@ cmd_restore() {
 		else
 			msg "    DISCONNECT ${d} NOW unless you are about to boot from it."
 		fi
-		msg "    Registered as ${lbl}. It shares no ${lbl} snapshot with ${POOL}, so the first 'opn-zclone run-clone' on it"
+		msg "    Registered as ${lbl}. It shares no ${lbl} snapshot with ${POOL}, so the first 'opn-zclone refresh-clone' on it"
 		msg "    asks for the label and rebuilds it from scratch (a full copy; not bootable while that runs)."
 	else
 		msg "    Shut down, DISCONNECT the drive you booted from (${POOL}) or set the firmware to boot ${d} first, then boot."
@@ -3654,16 +4136,18 @@ cmd_rescue() {
 	src=""; d=""; identity=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
-			--identity) [ $# -ge 2 ] || usage; identity="$2"; shift ;;
-			-*) usage ;;
-			*) if [ -z "$src" ]; then src="$1"; elif [ -z "$d" ]; then d="$1"; else usage; fi ;;
+			--identity) [ $# -ge 2 ] || usage "--identity needs a FILE"; identity="$2"; shift ;;
+			-*) usage "unknown option '$1'" "$1" ;;
+			*) if [ -z "$src" ]; then src="$1"; elif [ -z "$d" ]; then d="$1"; else usage "too many arguments"; fi ;;
 		esac
 		shift
 	done
+	# A lone drive name is the DISK (the bundle is then picked from the store).
+	if [ -n "$src" ] && [ -z "$d" ] && { [ ! -e "$src" ] || [ -c "$src" ]; } && { disk_exists "${src#/dev/}" || member_disk "$src" >/dev/null 2>&1; }; then d="$src"; src=""; fi
+	[ -z "$d" ] || { need_disk "$d"; d="$ND"; }
 	if rs_root="$(root_pool)"; then
-		die "this system runs from ZFS (pool ${rs_root}); rescue is for OPNsense's installer image. Here 'opn-zclone restore-bundle --stock' makes a drive from a bundle"
+		die "this system runs from ZFS (pool ${rs_root}); rescue is for OPNsense's installer image. Here 'opn-zclone restore-bundle --primary' makes a drive from a bundle"
 	fi
-	command -v zdb >/dev/null 2>&1 || die "missing tool: zdb"
 	if zpool list -H -o name "${STOCK_POOL}" >/dev/null 2>&1; then
 		die "a pool named ${STOCK_POOL} is already imported on this system, and rescue makes a new pool of that name; nothing was changed. 'zpool export ${STOCK_POOL}' releases it"
 	fi
@@ -3720,7 +4204,6 @@ cmd_rescue() {
 	RESCUE_OK=""
 	rescue_targets
 	if [ -n "$d" ]; then
-		disk_exists "$d" || die "no such disk: $d"
 		rs_why="$(rescue_problem "$d")"
 		[ -z "$rs_why" ] || die "${d} cannot take the bundle: ${rs_why}"
 	else
@@ -3743,7 +4226,7 @@ cmd_rescue() {
 		msg "Other drives hold a pool named ${STOCK_POOL} or the stock labels:"
 		other_systems_text
 		msg "rescue can go on, but the firewall must not be started with such a drive attached. ${OTHER_SYSTEMS_RISK}"
-		msg "Disconnect it before you start the firewall, or, if it is built in, erase it (rescue shows how at the end) or switch it off in the BIOS."
+		msg "Disconnect it before you start the firewall, or, if it is built in, clear it (rescue shows how at the end) or switch it off in the BIOS."
 	fi
 	confirm_erase "$d" "${STOCK_POOL}" "RESCUE will DESTROY everything on ${d} and make it this system's drive from the bundle:
   pool ${STOCK_POOL}, labels ${STOCK_EFI}/${STOCK_BOOT}/${STOCK_SWAP}/${STOCK_ZFS}, as a fresh install has them."
@@ -3789,7 +4272,7 @@ cmd_rescue() {
 		msg "    Do not start the firewall yet. These drives hold a pool named ${STOCK_POOL} or the stock labels:"
 		other_systems_text "      "
 		msg "    ${OTHER_SYSTEMS_RISK}"
-		msg "    Disconnect each of them. One that is built in: erase it now, from this shell, before you shut down"
+		msg "    Disconnect each of them. One that is built in: clear it now, from this shell, before you shut down"
 		msg "    (drive names can change at the next start), with:"
 		other_systems_text erase
 		msg "    or switch it off in the BIOS. Then shut down (shutdown -p now), remove the installer stick and the"
@@ -3812,27 +4295,400 @@ cmd_rescue() {
 	die "${pool} on ${d} did not pass the check (see above)"
 }
 
+# ---------------------------------------------------------------- wipe-drive, clear-drive
+
+# What wipe-drive and clear-drive never take, "DISK<TAB>why" per line, in
+# ERASE_KEEP. On a system that runs from ZFS: the disks of its pool. On
+# the installer image, rescue's rules: the drive the system was started
+# from and the drive that holds this script (erase_problem adds any bundle
+# store). SELF is how a hint names this script.
+erase_keep() {
+	if ek_pool="$(root_pool)"; then
+		detect_source
+		ERASE_KEEP="$(source_disks | awk -v p="$ek_pool" 'NF { printf "%s\tthe running system\047s drive (pool %s)\n", $1, p }')"
+		ERASE_LIVE=0; SELF="opn-zclone"
+	else
+		rescue_keep
+		ek_disk="$(path_disk "$0")" || die "cannot tell which drive holds this script ('$0'); refusing, since that drive could otherwise be erased"
+		[ -z "$ek_disk" ] || RESCUE_KEEP="${RESCUE_KEEP}
+${ek_disk}	it holds this script"
+		ERASE_KEEP="${RESCUE_KEEP}"
+		ERASE_LIVE=1; SELF="sh $0"
+	fi
+	need_pool_disks
+}
+
+# The disk of the store mounted at STORE_MNT, or nothing.
+store_mnt_disk() {
+	smd_dev="$(mount | awk -v m="${STORE_MNT}" '$3 == m { print $1; exit }')"
+	[ -z "$smd_dev" ] || member_disk "$smd_dev" 2>/dev/null || true
+}
+
+# Why disk $1 cannot be wiped or cleared, on one line, or nothing. The
+# store mounted at STORE_MNT is no reason: it is unmounted after the
+# questions, and its other mounts are refused then.
+erase_problem() {
+	ep_why="$(printf '%s\n' "${ERASE_KEEP}" | awk -F'\t' -v d="$1" '$1 == d { print $2; exit }')"
+	if [ -n "$ep_why" ]; then printf '%s\n' "$ep_why"; return 0; fi
+	if printf '%s\n' "${POOL_DISKS}" | grep -qxF -- "$1"; then printf 'a member of an imported pool\n'; return 0; fi
+	if [ "$(part_label "$1" 1)" = "${STORE_LABEL}" ]; then
+		[ "${ERASE_LIVE}" -eq 0 ] || { printf 'a bundle store\n'; return 0; }
+		[ "$(store_mnt_disk)" != "$1" ] || return 0
+	fi
+	if disk_has_mounts "$1"; then mounts_text; return 0; fi
+	[ "${ERASE_LIVE}" -eq 0 ] || return 0
+	case "$(disk_class "$1")" in
+		REGISTERED:*) ep_l="$(part_label "$1" 4)"
+			printf "it is clone %s, which this system refreshes; '%s forget-clone --wipe %s' forgets it and wipes the drive (--clear clears it)\n" "$ep_l" "${SELF}" "$ep_l" ;;
+	esac
+	return 0
+}
+
+# The drive to erase, picked by number from those that can be; the others
+# are listed with why. Sets PICK.
+erase_choose() {
+	ec_ok=""; ec_left=""
+	for ec_d in $(disk_list); do
+		ec_why="$(erase_problem "$ec_d")"
+		if [ -n "$ec_why" ]; then ec_left="${ec_left}  ${ec_d}: ${ec_why}
+"; else ec_ok="${ec_ok} ${ec_d}"; fi
+	done
+	[ -z "$ec_left" ] || { msg "Drives left out:" >&2; printf '%s' "$ec_left" >&2; }
+	set -- $ec_ok
+	if [ $# -eq 0 ]; then PICK="$(wait_for_new_disk)"; return 0; fi
+	msg "Drives that can be erased:" >&2
+	pick_one "$@" || PICK="$(wait_for_new_disk)"
+}
+
+# What disk $1 holds, in a line, before the question (confirm_erase
+# describes a drive that holds a system or a pool).
+erase_describe() {
+	case "$(disk_class "$1")" in
+		STORE) if [ "$(store_mnt_disk)" = "$1" ]; then
+				msg "$1 is the bundle store mounted at ${STORE_MNT}, with $(STOREDIR="${STORE_MNT}/${BUNDLE_SUBDIR}"; store_bundles | wc -l | tr -d ' ') bundle(s); it is unmounted first."
+			else msg "$1 is a bundle store; every bundle on it is erased."; fi ;;
+		FOREIGN:*|STALE:*) msg "$1 is clone drive $(part_label "$1" 4), which is not on this system's list of clones." ;;
+		BLANK) msg "$1 holds no ZFS pool or system that this program can read." ;;
+	esac
+}
+
+# Writes zeros to $1 (a device or a file, which keeps its length) from
+# byte $2 for $3 bytes: whole MiB, then blocks of $4 bytes (the sector
+# size; 512 for a file), then single bytes, each stage only where its
+# block size fits the position. Never trusts dd's exit status alone: the
+# bytes it says it wrote must be the bytes asked for. ZW_DONE: bytes
+# written; ZW_ERR: why it stopped. Returns 1 unless all was written.
+zero_write() {
+	ZW_DONE=0; ZW_ERR=""
+	zw_at="$2"; zw_left="$3"
+	for zw_bs in 1048576 "$4" 1; do
+		zw_n=$((zw_left / zw_bs))
+		[ "$zw_n" -gt 0 ] && [ $((zw_at % zw_bs)) -eq 0 ] || continue
+		zw_out="$(dd if=/dev/zero of="$1" bs="$zw_bs" seek=$((zw_at / zw_bs)) count="$zw_n" conv=notrunc 2>&1)" && zw_rc=0 || zw_rc=$?
+		zw_got="$(printf '%s\n' "$zw_out" | awk '$1 ~ /^[0-9]+$/ && $2 == "bytes" { b = $1 } END { print b + 0 }')"
+		ZW_DONE=$((ZW_DONE + zw_got))
+		if [ "$zw_rc" -ne 0 ] || [ "$zw_got" -ne $((zw_n * zw_bs)) ]; then
+			ZW_ERR="$(printf '%s\n' "$zw_out" | grep -v -e 'records in' -e 'records out' -e ' bytes ' | head -n 1)"
+			ZW_ERR="${ZW_ERR:-dd wrote $(group_digits "$zw_got") of $(group_digits $((zw_n * zw_bs))) bytes (exit ${zw_rc})}"
+			return 1
+		fi
+		zw_at=$((zw_at + zw_got)); zw_left=$((zw_left - zw_got))
+	done
+	[ "$zw_left" -eq 0 ] || { ZW_ERR="$(group_digits "$zw_left") bytes at $(group_digits "$zw_at") do not fit a block of $4 bytes"; return 1; }
+}
+
+# Clears disk $1 for reuse: the ZFS label of each freebsd-zfs partition
+# and of the whole drive where zdb reads one, the partition table, and
+# the first and last MiB (what a table gpart could not read leaves). A
+# step that fails does not stop the others; CLEAR_FAILED names them.
+clear_drive() {
+	CLEAR_FAILED=""
+	for cd_p in $(gpart show "$1" 2>/dev/null | awk -v d="$1" '$4 == "freebsd-zfs" { print d "p" $3 }') "$1"; do
+		zdb -l "/dev/${cd_p}" 2>/dev/null | grep -q 'pool_guid:' || continue
+		zpool labelclear -f "/dev/${cd_p}" >/dev/null 2>&1 || CLEAR_FAILED="${CLEAR_FAILED}the ZFS label on ${cd_p}, "
+	done
+	if gpart show "$1" >/dev/null 2>&1; then
+		gpart destroy -F "$1" >/dev/null 2>&1 || CLEAR_FAILED="${CLEAR_FAILED}the partition table, "
+	fi
+	set -- "$1" $(disk_geometry "$1")
+	cd_ends=1048576; [ "$3" -ge 2097152 ] || cd_ends=$(($3 / 2 / $2 * $2))
+	zero_write "/dev/$1" 0 "$cd_ends" "$2" || CLEAR_FAILED="${CLEAR_FAILED}the first MiB (${ZW_ERR}), "
+	zero_write "/dev/$1" $((($3 - cd_ends) / $2 * $2)) "$cd_ends" "$2" || CLEAR_FAILED="${CLEAR_FAILED}the last MiB (${ZW_ERR}), "
+}
+
+# The MiB ranges of disk $1 that hold data, read before anything is
+# erased, "START COUNT" per line in WIPE_USED: its swap partitions, and
+# the metaslabs of its ZFS pool that have a space map, as zdb lists them
+# (their offsets count from the pool's data area, 4 MiB into the
+# partition). WIPE_MAP says what was found, or why the plain order is
+# used. Only the order of the writing depends on it.
+wipe_map() {
+	WIPE_USED=""; WIPE_MAP="from first to last sector (no areas in use were found)"
+	set -- "$1" $(disk_geometry "$1")
+	wm_tbl="$(gpart show "$1" 2>/dev/null)" || wm_tbl=""
+	WIPE_USED="$(printf '%s\n' "$wm_tbl" | awk -v s="$2" '$4 == "freebsd-swap" { a = int($1 * s / 1048576); print a, int((($1 + $2) * s + 1048575) / 1048576) - a }')"
+	wm_swap="${WIPE_USED}"
+	[ -z "${WIPE_USED}" ] || WIPE_MAP="swap first, then the rest"
+	wm_pool="$(disk_pool "$1")"
+	[ -n "$wm_pool" ] || return 0
+	set -- "$1" "$2" "$3" $wm_pool
+	wm_start=0
+	[ "$6" = "$1" ] || wm_start="$(printf '%s\n' "$wm_tbl" | awk -v i="${6##*p}" '$3 == i { print $1; exit }')"
+	wm_shift="$(zdb -e -p "/dev/$6" -C "$5" 2>/dev/null)" && wm_ms="$(zdb -e -p "/dev/$6" -m "$5" 2>/dev/null)" || wm_shift=""
+	wm_shift="$(printf '%s\n' "$wm_shift" | awk '$1 == "metaslab_shift:" { print $2; exit }')"
+	wm_ms="$(printf '%s\n' "${wm_ms:-}" | awk '$1 == "metaslab" && $3 == "offset" && $5 == "spacemap" && $6 ~ /^[0-9]+$/ && $6 > 0 { print $4 }')"
+	case "${wm_start}" in *[!0-9]*|'') wm_shift="" ;; esac
+	case "${wm_shift}" in *[!0-9]*|'') WIPE_MAP="from first to last sector (the map of pool '$4' could not be read)"; return 0 ;; esac
+	[ -n "$wm_ms" ] || { WIPE_MAP="from first to last sector (zdb showed no metaslab in use in pool '$4')"; return 0; }
+	wm_len=$((1 << wm_shift)); wm_base=$((wm_start * $2 + 4194304)); wm_list=""
+	for wm_o in $wm_ms; do
+		case "$wm_o" in *[!0-9a-fA-F]*) WIPE_MAP="from first to last sector (zdb's map of pool '$4' was not understood)"; return 0 ;; esac
+		wm_a=$((wm_base + 0x$wm_o))
+		[ $((wm_a + wm_len)) -le "$3" ] || { WIPE_MAP="from first to last sector (zdb's map of pool '$4' reaches past the end of the drive)"; return 0; }
+		wm_list="${wm_list}$((wm_a / 1048576)) $(((wm_a + wm_len + 1048575) / 1048576 - wm_a / 1048576))
+"
+	done
+	WIPE_USED="$(printf '%s\n%s' "${WIPE_USED}" "$wm_list" | awk 'NF')"
+	WIPE_MAP="$(printf '%s\n' "$wm_ms" | wc -l | tr -d ' ') metaslab(s) of pool '$4'${wm_swap:+ and the swap} in use first, then the rest"
+}
+
+# The order of the writing over $1 whole MiB: the ranges on stdin ("START
+# COUNT", any order, may overlap or pass the end) merged, as part "used",
+# then the blocks they leave out, as part "rest", "PART START COUNT" per
+# line. Together they cover 0 to $1 - 1 once.
+wipe_plan() {
+	awk 'NF == 2' | sort -n -k1,1 | awk -v full="$1" '
+		{ s = $1 + 0; e = s + $2; if (s < 0) s = 0; if (e > full) e = full; if (e <= s) next
+		  if (k && s <= E[k]) { if (e > E[k]) E[k] = e; next }
+		  k++; S[k] = s; E[k] = e }
+		END {
+			for (i = 1; i <= k; i++) print "used", S[i], E[i] - S[i]
+			at = 0
+			for (i = 1; i <= k; i++) { if (S[i] > at) print "rest", at, S[i] - at; at = E[i] }
+			if (full > at) print "rest", at, full - at
+		}'
+}
+
+# A bundle store's files, overwritten in place with zeros, whole length,
+# while the store is mounted (at STORE_MNT, mounted here when it is not),
+# then synced and unmounted: where UFS keeps them is not read, so this is
+# the way to reach them first. Returns 1, having said why, when it could
+# not be done; the whole drive is written after it anyway.
+wipe_store_files() {
+	WIPE_PART="the bundle files"
+	if [ "$(store_mnt_disk)" != "$1" ]; then
+		store_mounted && { msg "Another store is mounted at ${STORE_MNT}; the files of $1 are not written first."; return 1; }
+		mkdir -p "${STORE_MNT}"
+		mount -t ufs -o noatime "/dev/$1p1" "${STORE_MNT}" 2>/dev/null || { msg "The store on $1 could not be mounted; its files are not written first."; return 1; }
+		WIPE_MOUNTED=1
+	fi
+	msg "Overwriting the store's files in place first."
+	wsf_failed=0
+	WIPE_FIRST_WHAT="the store's files"
+	while IFS= read -r wsf_f; do
+		[ -f "$wsf_f" ] || continue
+		wsf_n="$(wc -c < "$wsf_f" | tr -d ' ')" || continue
+		zero_write "$wsf_f" 0 "$wsf_n" 512 || { msg "  could not overwrite '${wsf_f}': ${ZW_ERR}"; wsf_failed=1; }
+		WIPE_FILES_DONE=$((${WIPE_FILES_DONE:-0} + 1))
+	done <<EOF
+$(find "${STORE_MNT}" -type f 2>/dev/null)
+EOF
+	sync
+	umount "${STORE_MNT}" || die "cannot unmount ${STORE_MNT} after overwriting its files; something is using it. The drive is not wiped yet."
+	WIPE_MOUNTED=0
+	[ "$wsf_failed" -eq 0 ] || return 1
+	WIPE_FIRST_DONE=1
+	msg "  ${WIPE_FILES_DONE:-0} file(s) overwritten."
+}
+
+# Writes zeros over all of disk $1 in the order wipe_plan gives, a dd of
+# WIPE_STEP_MIB at a time, with a line every WIPE_REPORT_SECONDS, then the
+# sectors after the last whole MiB. Dies on a write error, saying how far
+# it got. WIPE_DISK and WIPE_PART tell on_exit what a stop leaves.
+wipe_write() {
+	set -- "$1" $(disk_geometry "$1")
+	ww_full=$(($3 / 1048576)); ww_tail=$(($3 - ww_full * 1048576))
+	ww_t0="$(date +%s)"; ww_last="$ww_t0"; ww_done=0
+	WIPE_DISK="$1"
+	ww_plan="$(printf '%s\n' "${WIPE_USED}" | wipe_plan "$ww_full")
+tail ${ww_full} ${ww_tail}"
+	while read -r ww_part ww_s ww_c; do
+		[ -n "$ww_part" ] || continue
+		case "$ww_part" in used) WIPE_PART="the areas in use" ;; rest) WIPE_PART="the rest of the drive" ;; tail) WIPE_PART="the last sectors" ;; esac
+		if [ "$ww_part" = tail ]; then
+			[ "$ww_c" -gt 0 ] || continue
+			zero_write "/dev/$1" $((ww_s * 1048576)) "$ww_c" "$2" || wipe_failed "$1" $((ww_done + ZW_DONE)) "$3"
+			ww_done=$((ww_done + ww_c))
+			continue
+		fi
+		ww_end=$((ww_s + ww_c))
+		while [ "$ww_s" -lt "$ww_end" ]; do
+			ww_n=${WIPE_STEP_MIB}; [ $((ww_s + ww_n)) -le "$ww_end" ] || ww_n=$((ww_end - ww_s))
+			zero_write "/dev/$1" $((ww_s * 1048576)) $((ww_n * 1048576)) "$2" || wipe_failed "$1" $((ww_done + ZW_DONE)) "$3"
+			ww_done=$((ww_done + ww_n * 1048576)); ww_s=$((ww_s + ww_n)); WIPE_WRITTEN="$ww_done"
+			ww_now="$(date +%s)"
+			if [ $((ww_now - ww_last)) -ge "${WIPE_REPORT_SECONDS}" ]; then
+				ww_last="$ww_now"; ww_rate=$((ww_done / (ww_now - ww_t0 + 1)))
+				msg "  wiping $1, ${WIPE_PART}: $(human_bytes "$ww_done") of $(human_bytes "$3") ($((ww_done * 100 / $3))%), $(human_bytes "$ww_rate")/s, about $(took_text $((($3 - ww_done) / (ww_rate + 1)))) left"
+			fi
+		done
+		[ "$ww_part" != used ] || WIPE_FIRST_DONE=1
+	done <<EOF
+${ww_plan}
+EOF
+	[ "$ww_done" -eq "$3" ] || wipe_failed "$1" "$ww_done" "$3"
+	WIPE_DISK=""
+	WIPE_TOOK=$(($(date +%s) - ww_t0))
+}
+
+# A write that failed or fell short: how far the wipe got, then exit 1.
+wipe_failed() {
+	WIPE_DISK=""
+	log "wipe-drive: writing ${1} failed at $(group_digits "$2") of $(group_digits "$3") bytes, in ${WIPE_PART}: ${ZW_ERR}"
+	die "$1 is only partly wiped: writing stopped after $(human_bytes "$2") of $(human_bytes "$3") ($(($2 * 100 / $3))%), in ${WIPE_PART}, with: ${ZW_ERR}. Data may remain on the rest of it."
+}
+
+# Reads disk $1 back in WIPE_SAMPLES samples of 1 MiB spread from the
+# first MiB to the last, and its last sectors after them: a drive that
+# took the writes but kept its old data shows here. A full read would
+# take as long as the writing again; every write was counted already.
+wipe_check() {
+	set -- "$1" $(disk_geometry "$1")
+	wc_full=$(($3 / 1048576)); wc_tail=$(($3 - wc_full * 1048576))
+	wc_n=${WIPE_SAMPLES}; [ "$wc_full" -ge "$wc_n" ] || wc_n=$wc_full
+	make_work_dir
+	wc_i=0
+	while [ "$wc_i" -lt "$wc_n" ]; do
+		wc_b=0; [ "$wc_n" -le 1 ] || wc_b=$((wc_i * (wc_full - 1) / (wc_n - 1)))
+		wipe_sample "$1" 1048576 "$wc_b" 1
+		wc_i=$((wc_i + 1))
+	done
+	[ "$wc_tail" -eq 0 ] || wipe_sample "$1" "$2" $((wc_full * 1048576 / $2)) $((wc_tail / $2))
+	WIPE_CHECKED="${wc_n} sample(s) of 1 MiB from the first MiB to the last$([ "$wc_tail" -eq 0 ] || printf ', and the %s sectors after them' $((wc_tail / $2)))"
+}
+
+# One sample for wipe_check: $4 blocks of $2 bytes from block $3 of disk
+# $1 must read back in full and hold only zeros.
+wipe_sample() {
+	rm -f "${WORK_DIR}/sample"
+	dd if="/dev/$1" of="${WORK_DIR}/sample" bs="$2" skip="$3" count="$4" 2>/dev/null || true
+	ws_got="$(wc -c < "${WORK_DIR}/sample" 2>/dev/null | tr -d ' ')" || ws_got=0
+	[ "${ws_got:-0}" -eq $(($2 * $4)) ] || die "reading $1 back failed at byte $(group_digits $(($2 * $3))); the drive was written in full, but this check could not confirm it"
+	[ "$(tr -d '\000' < "${WORK_DIR}/sample" | wc -c | tr -d ' ')" -eq 0 ] || die "$1 does not hold the zeros written at byte $(group_digits $(($2 * $3))): the drive did not keep what was written, and data may remain on it. Do not rely on this wipe; destroy the drive."
+}
+
+# Erases disk $2, which every check has passed: $1 = clear clears it for
+# reuse; $1 = wipe reads where its data is, overwrites the bundle files
+# of a store in place, clears it, sends TRIM, writes zeros over all of it
+# (the areas in use first) and reads samples back.
+erase_drive() {
+	if [ "$1" = clear ]; then
+		step "clear $2"
+		clear_drive "$2"
+		if [ -n "${CLEAR_FAILED}" ]; then
+			log "clear-drive: $2 only partly cleared; could not clear ${CLEAR_FAILED%, }"
+			die "$2 could not be cleared in full: ${CLEAR_FAILED%, } failed (a failing drive?); what could be was cleared"
+		fi
+		log "clear-drive: cleared $2 (ZFS labels and partition table)"
+		step "done"
+		msg "==> $2 is cleared: no ZFS label or partition table is left, so it can be used again."
+		msg "    Its data is still on it and can be recovered with the right tools; '${SELF} wipe-drive $2' overwrites it."
+		return 0
+	fi
+	step "map $2"
+	set -- "$2" $(disk_geometry "$2")
+	wipe_map "$1"
+	WIPE_DISK="$1"; WIPE_FIRST_DONE=0; WIPE_WRITTEN=0
+	WIPE_FIRST_WHAT=""; [ -z "${WIPE_USED}" ] || WIPE_FIRST_WHAT="the areas in use"
+	if [ "$(part_label "$1" 1)" = "${STORE_LABEL}" ]; then
+		step "overwrite the files of the store on $1"
+		! wipe_store_files "$1" || WIPE_MAP="the store's files were overwritten in place first; now the whole drive, from first to last sector"
+	fi
+	disk_has_mounts "$1" && die "$1 cannot be erased: $(mounts_text); nothing more was changed"
+	log "wipe-drive: start on $1, $(group_digits "$3") bytes; ${WIPE_MAP}"
+	step "wipe $1"
+	clear_drive "$1"
+	[ -z "${CLEAR_FAILED}" ] || msg "Could not clear ${CLEAR_FAILED%, }; the writing goes over those parts too."
+	if command -v trim >/dev/null 2>&1 && trim -f -q "/dev/$1" >/dev/null 2>&1; then
+		msg "TRIM sent for all of $1 (the drive may or may not act on it; the writing does not count on it)."
+	else
+		msg "The drive did not take TRIM (most USB sticks do not); the writing does not need it."
+	fi
+	msg "Writing zeros over all of $1 ($(human_bytes "$3")), ${WIPE_MAP}; a line every ${WIPE_REPORT_SECONDS} s says how far it is (Ctrl-C stops it)."
+	wipe_write "$1"
+	step "check $1"
+	msg "Reading samples back from $1."
+	wipe_check "$1"
+	log "wipe-drive: wiped $1, $(group_digits "$3") bytes in $(took_text "${WIPE_TOOK}"); checked ${WIPE_CHECKED}"
+	step "done"
+	msg ""
+	msg "==> $1 is wiped: all $(human_bytes "$3") written with zeros in $(took_text "${WIPE_TOOK}"); ${WIPE_CHECKED} read back as zeros."
+	msg "    ${WIPE_LIMIT_TEXT}"
+}
+
+# wipe-drive ($1 = wipe) and clear-drive ($1 = clear).
+cmd_erase() {
+	ce_mode="$1"; shift
+	d=""
+	for a; do
+		case "$a" in
+			-*) usage "unknown option '$a'" "$a" ;;
+			*) [ -z "$d" ] || usage "too many arguments"; d="$a" ;;
+		esac
+	done
+	NO_POOL_WORK=1
+	[ -z "$d" ] || { need_disk "$d"; d="$ND"; }
+	erase_keep
+	[ "${ERASE_LIVE}" -eq 0 ] || rescue_mountd
+	if [ -z "$d" ] && [ "${CMD_GIVEN:-}" = wipe-store ]; then d="$(store_disk)" || die "no bundle store drive is attached"; fi
+	if [ -z "$d" ]; then erase_choose; d="${PICK}"; fi
+	need_disk "$d"; d="$ND"
+	if [ "${CMD_GIVEN:-}" = wipe-store ] && [ "$(part_label "$d" 1)" != "${STORE_LABEL}" ]; then
+		die "$d is not a bundle store (no ${STORE_LABEL} label on partition 1); '${SELF} wipe-drive $d' wipes any drive"
+	fi
+	ce_why="$(erase_problem "$d")"
+	[ -z "$ce_why" ] || die "$d cannot be erased: ${ce_why}"
+	show_drive "$d"
+	erase_describe "$d"
+	set -- $(disk_geometry "$d")
+	if [ "$ce_mode" = wipe ]; then
+		ce_text="WIPE-DRIVE will overwrite all of ${d} ($(human_bytes "$2")) with zeros, then read samples back. At 200 MiB/s (a fast drive) that takes about $(took_text $(($2 / 209715200 + 1))); at 20 MiB/s (a slow USB stick) about $(took_text $(($2 / 20971520 + 1))). Ctrl-C stops it."
+	else
+		ce_text="CLEAR-DRIVE will clear the ZFS labels and the partition table of ${d}, so it can be used again. Its data stays on it and can be recovered with the right tools; '${SELF} wipe-drive ${d}' overwrites it."
+	fi
+	confirm_erase "$d" "${ce_mode} ${d}" "$ce_text"
+	drive_recheck "$d"
+	erase_keep
+	ce_why="$(erase_problem "$d")"
+	[ -z "$ce_why" ] || die "$d cannot be erased: ${ce_why}; nothing was changed"
+	if [ "$ce_mode" = clear ] || [ "$(part_label "$d" 1)" != "${STORE_LABEL}" ]; then
+		if [ "$(store_mnt_disk)" = "$d" ]; then sync; umount "${STORE_MNT}" || die "cannot unmount ${STORE_MNT}; something is using it; nothing was changed"; fi
+		disk_has_mounts "$d" && die "$d cannot be erased: $(mounts_text); nothing was changed"
+	fi
+	erase_drive "$ce_mode" "$d"
+}
+
 # Bundle store drive: one GPT partition, UFS2 with soft updates, labelled
 # so it can be found and mounted by label on any boot.
 cmd_store() {
-	[ $# -ge 1 ] || usage
+	[ $# -ge 1 ] || usage "no store action"
 	sub="$1"; shift
 	case "$sub" in
 	init)
-		[ $# -le 1 ] || usage
+		[ $# -le 1 ] || usage "too many arguments"
 		if [ $# -eq 1 ]; then d="$1"; else choose_register_disk; d="${PICK}"; fi
-		disk_exists "$d" || die "no such disk: $d"
+		need_disk "$d"; d="$ND"
 		is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
 		need_pool_disks
 		printf '%s\n' "${POOL_DISKS}" | grep -qxF -- "$d" && die "$d is a member of an imported pool; refusing"
 		if [ "$(part_label "$d" 1)" = "${STORE_LABEL}" ] && store_mounted; then umount "${STORE_MNT}" || die "cannot unmount ${STORE_MNT}"; fi
-		disk_has_mounts "$d" && die "$d has mounted filesystems; unmount them first"
+		disk_has_mounts "$d" && die "$d cannot be used: $(mounts_text)"
 		existing="$(part_label "$d" 4)"
 		case "$existing" in
-			${LABEL_PREFIX}*) registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; unregister it first" ;;
+			${LABEL_PREFIX}*) registry_lookup "$existing" >/dev/null 2>&1 && die "$d is registered clone ${existing}; forget it first ('opn-zclone forget-clone')" ;;
 		esac
 		show_drive "$d"
-		msg "STORE INIT will DESTROY everything on ${d} and make it a UFS bundle store."
+		msg "CREATE-STORE will DESTROY everything on ${d} and make it a UFS bundle store."
 		confirm_exact "${STORE_LABEL}"
 		drive_recheck "$d"
 		is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
@@ -3840,7 +4696,7 @@ cmd_store() {
 		printf '%s\n' "${POOL_DISKS}" | grep -qxF -- "$d" && die "$d is a member of an imported pool; refusing"
 		step "format ${d} as bundle store"
 		store_mounted && [ "$(store_disk 2>/dev/null)" = "$d" ] && umount "${STORE_MNT}"
-		disk_has_mounts "$d" && die "$d has mounted filesystems; unmount them first"
+		disk_has_mounts "$d" && die "$d cannot be used: $(mounts_text)"
 		zpool labelclear -f "/dev/${d}p4" >/dev/null 2>&1 || true
 		gpart destroy -F "$d" >/dev/null 2>&1 || true
 		gpart create -s gpt "$d" >/dev/null
@@ -3876,26 +4732,6 @@ cmd_store() {
 		umount "${STORE_MNT}" || die "umount failed (something is using ${STORE_MNT})"
 		msg "unmounted ${STORE_MNT}; the store drive can be unplugged"
 		;;
-	wipe)
-		[ $# -le 1 ] || usage
-		if [ $# -eq 1 ]; then d="$1"; else d="$(store_disk)" || die "no bundle store drive is attached"; fi
-		disk_exists "$d" || die "no such disk: $d"
-		[ "$(part_label "$d" 1)" = "${STORE_LABEL}" ] || die "$d is not a bundle store (no ${STORE_LABEL} label on partition 1)"
-		is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
-		show_drive "$d"
-		n="$(STOREDIR="${STORE_MNT}/${BUNDLE_SUBDIR}"; store_mounted && store_bundles | wc -l | tr -d ' ' || echo "?")"
-		msg "WIPE STORE will DESTROY the bundle store on ${d} (${n} bundle(s)) so the drive can be reused."
-		confirm_exact "${STORE_LABEL}"
-		drive_recheck "$d"
-		is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
-		step "wipe store ${d}"
-		store_mounted && { sync; umount "${STORE_MNT}" || die "cannot unmount ${STORE_MNT}; something is using it"; }
-		disk_has_mounts "$d" && die "$d still has mounted filesystems"
-		gpart destroy -F "$d" >/dev/null || die "gpart destroy failed on $d"
-		log "store: wiped ${d}"
-		step "done"
-		msg "==> ${d} is blank; 'opn-zclone register-clone' or 'opn-zclone init-store' can use it."
-		;;
 	status)
 		d="$(store_disk)" || { msg "no bundle store drive attached"; return 0; }
 		set -- $(disk_geometry "$d")
@@ -3910,7 +4746,7 @@ cmd_store() {
 			msg "not mounted ('opn-zclone mount-store')"
 		fi
 		;;
-	*) usage ;;
+	*) usage "unknown store action '${sub}'" ;;
 	esac
 }
 
@@ -3948,7 +4784,7 @@ cmd_status() {
 	fi
 	for f in "${STATE_DIR}"/rebuild-*; do
 		[ -f "$f" ] || continue
-		msg "  ${f##*/rebuild-}: a rebuild did not finish; 'opn-zclone run-clone' offers it again"
+		msg "  ${f##*/rebuild-}: a rebuild did not finish; 'opn-zclone refresh-clone' offers it again"
 	done
 	msg ""
 	msg "Last run per drive:"
@@ -3962,7 +4798,8 @@ cmd_status() {
 	[ "$found" -eq 1 ] || msg "  (none)"
 	msg ""
 	msg "Clone snapshots on ${POOL}:"
-	zfs list -H -o name,used,creation -t snapshot -d 1 "${POOL}" | grep "@${LABEL_PREFIX}" | sed 's/^/  /' || msg "  (none)"
+	st_snaps="$(zfs list -H -o name,used,creation -t snapshot -d 1 "${POOL}" | grep "@${LABEL_PREFIX}")" || st_snaps=""
+	if [ -n "$st_snaps" ]; then printf '%s\n' "$st_snaps" | sed 's/^/  /'; else msg "  (none)"; fi
 	msg ""
 	msg "Imported clone pools (should be none between runs):"
 	p="$(imported_clone_pools)"
@@ -3978,7 +4815,8 @@ cmd_status() {
 	elif hook_installed; then msg "Boot guard: installed (${HOOK})"; else msg "Boot guard: NOT installed; run 'opn-zclone install-guard'"; fi
 	msg ""
 	msg "Exported clone pools visible right now:"
-	zpool import 2>/dev/null | grep -E 'pool:|id:|state:' | sed 's/^/  /' || msg "  (none)"
+	st_import="$(zpool import 2>/dev/null | grep -E 'pool:|id:|state:')" || st_import=""
+	if [ -n "$st_import" ]; then printf '%s\n' "$st_import" | sed 's/^/  /'; else msg "  (none)"; fi
 }
 
 # Recover from a run that died after import: unmount anything mounted
@@ -4169,7 +5007,7 @@ check_install_path() {
 }
 
 cmd_install() {
-	[ $# -eq 0 ] || usage
+	[ $# -eq 0 ] || usage "too many arguments"
 	NO_POOL_WORK=1
 	POOL="$(root_pool)" || die "/ is not on ZFS: opn-zclone copies a ZFS root pool, so it has nothing to do on this system; nothing was installed"
 	in_self="$0"
@@ -4287,11 +5125,11 @@ cmd_update() {
 	NO_POOL_WORK=1
 	up_mode="download"
 	case "${1:-}" in
-		--undo) [ $# -eq 1 ] || usage; update_undo; return 0 ;;
-		--check) [ $# -eq 1 ] || usage; up_mode="check" ;;
+		--undo) [ $# -eq 1 ] || usage "too many arguments"; update_undo; return 0 ;;
+		--check) [ $# -eq 1 ] || usage "too many arguments"; up_mode="check" ;;
 		'') ;;
-		-*) usage ;;
-		*) [ $# -eq 1 ] || usage; up_mode="file" ;;
+		-*) usage "unknown option '$1'" "$1" ;;
+		*) [ $# -eq 1 ] || usage "too many arguments"; up_mode="file" ;;
 	esac
 	POOL="$(root_pool)" || die "/ is not on ZFS; opn-zclone has nothing to do on this system"
 	[ -f "${INSTALL_PATH}" ] && [ ! -L "${INSTALL_PATH}" ] || die "opn-zclone is not installed at '${INSTALL_PATH}'; install it first ('sh FILE install'); nothing was changed"
@@ -4358,12 +5196,14 @@ cmd_update() {
 	msg "Running the new version's install:"
 	up_ok=1
 	sh "$up_new" install || up_ok=0
+	up_kept=""
 	if cmp -s "$up_new" "${INSTALL_PATH}"; then
 		mv -f "${STATE_DIR}/.previous-new.$$" "${PREVIOUS}"
 		msg "Kept ${up_have} as '${PREVIOUS}'"
+		up_kept="; ${up_have} kept as '${PREVIOUS}'"
 	fi
 	[ "$up_ok" -eq 1 ] || die "the install of ${up_ver} stopped (see above); '${INSTALL_PATH}' is a whole script, ${up_have} or ${up_ver} ('opn-zclone version' says which)"
-	log "update: ${up_have} -> ${up_ver}; ${up_have} kept as '${PREVIOUS}'"
+	log "update: ${up_have} -> ${up_ver}${up_kept}"
 	STEP="done"
 }
 
@@ -4418,22 +5258,41 @@ update_undo() {
 
 # ---------------------------------------------------------------- main
 
-[ $# -ge 1 ] || usage
-case "$1" in
+CMD=""
+if [ $# -eq 0 ]; then
+	help_screen
+	STEP="done"
+	exit 64
+fi
+CMD_GIVEN="$1"
+CMD="$(new_name "$1")"; shift
+case "$CMD" in
 	version|--version|-V) msg "opn-zclone ${VERSION}"; STEP="done"; exit 0 ;;
 	changelog) cmd_changelog; STEP="done"; exit 0 ;;
 	action-text) action_text; STEP="done"; exit 0 ;;
-	help|-h|--help) usage ;;
+	help|-h|--help) cmd_help "$@" ;;
 esac
+help_entry "$CMD" >/dev/null || unknown_command "$CMD"
+# COMMAND --help (or -h) anywhere among its arguments shows its help and
+# runs nothing, so a command that erases never starts on a mistyped request.
+for a; do
+	case "$a" in -h|--help) help_one "$CMD"; STEP="done"; exit 0 ;; esac
+done
+# An option the command does not know is refused here, the same way for
+# every command: the options are those its help names.
+mn_known="$(help_entry "$CMD" | grep -o -- '--[a-z][a-z-]*' | sort -u)"
+[ "$CMD" != restore-bundle ] || mn_known="${mn_known} --stock"
+for a; do
+	case "$a" in -*) printf '%s\n' ${mn_known} | grep -qxF -- "$a" || usage "unknown option '$a'" "$a" ;; esac
+done
 need_root
-need_tools
-case "$1" in install|update|install-guard|remove-guard|list-bundles|prune-bundles|set-keep|rescue) ;; *) detect_source ;; esac
-cmd="$1"; shift
-case "$cmd" in
-	register-clone)   cmd_register "$@" ;;
-	run-clone|run)    cmd_run "$@" ;;
-	unregister-clone) cmd_unregister "$@" ;;
-	make-primary)     cmd_primary "$@" ;;
+need_tools "$CMD" "${1:-}"
+case "$CMD" in install|update|install-guard|remove-guard|list-bundles|prune-bundles|set-keep|rescue|wipe-drive|clear-drive) ;; *) detect_source ;; esac
+case "$CMD" in
+	create-clone)     cmd_register "$@" ;;
+	refresh-clone)    cmd_run "$@" ;;
+	forget-clone)     cmd_unregister "$@" ;;
+	create-primary)   cmd_primary "$@" ;;
 	verify-clone)     cmd_verify "$@" ;;
 	cleanup-clone)    cmd_cleanup; STEP="done" ;;
 	create-bundle)    cmd_bundle "$@" ;;
@@ -4442,20 +5301,19 @@ case "$cmd" in
 	set-keep)         cmd_set_keep "$@"; STEP="done" ;;
 	restore-bundle)   cmd_restore "$@" ;;
 	rescue)           cmd_rescue "$@" ;;
-	init-store)       cmd_store init "$@"; STEP="done" ;;
+	create-store)     cmd_store init "$@"; STEP="done" ;;
 	mount-store)      cmd_store mount "$@"; STEP="done" ;;
-	umount-store|unmount-store) cmd_store umount "$@"; STEP="done" ;;
+	umount-store)     cmd_store umount "$@"; STEP="done" ;;
 	store-status)     cmd_store status "$@"; STEP="done" ;;
-	wipe-store)       cmd_store wipe "$@"; STEP="done" ;;
 	list-drives)      cmd_list; STEP="done" ;;
+	wipe-drive)       cmd_erase wipe "$@" ;;
+	clear-drive)      cmd_erase clear "$@" ;;
 	status)           cmd_status; STEP="done" ;;
 	install-guard)    cmd_hook "$@"; STEP="done" ;;
 	remove-guard)     cmd_hook --remove; STEP="done" ;;
 	install)          cmd_install "$@"; STEP="done" ;;
 	update)           cmd_update "$@"; STEP="done" ;;
-	changelog)        cmd_changelog; STEP="done" ;;
-	help|-h|--help)   usage ;;
-	*)                msg "unknown command: ${cmd}" >&2; usage ;;
+	*)                unknown_command "$CMD" ;;
 esac
 
 # End of File #
