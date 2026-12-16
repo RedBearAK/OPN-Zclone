@@ -12,7 +12,7 @@ Common questions, such as which drives can stay plugged in and what to do when s
 > **This tool erases drives.** Every command that does so shows you the drive first and asks you to type a confirmation. Read what it shows. You use it at your own risk, and you should have a separate backup of your OPNsense configuration.
 
 > [!WARNING]
-> **Every clone, and every bundle you don't encrypt, contains all the secrets of the firewall it was made from:** the configuration, passwords and password hashes, VPN keys and certificates. Anyone who gets hold of the drive or the files can read them. Protect them as you protect the firewall itself, and overwrite or destroy a drive before you give it away or throw it out. The wipe commands of `opn-zclone` only make a drive ready for reuse; they do not remove the data for good.
+> **Every clone, and every bundle you don't encrypt, contains all the secrets of the firewall it was made from:** the configuration, passwords and password hashes, VPN keys and certificates. Anyone who gets hold of the drive or the files can read them. Protect them as you protect the firewall itself. Before you give a drive away or throw it out, overwrite it with `opn-zclone wipe-drive` or destroy it; the [FAQ](FAQ.md#who-can-read-my-passwords-and-keys-on-a-clone-or-bundle) says what a wipe can and can't do.
 
 ## What it does
 
@@ -23,6 +23,7 @@ Common questions, such as which drives can stay plugged in and what to do when s
 - Rebuilds a dead firewall's drive from a bundle, with nothing but the bundle store and an OPNsense installer stick
 - Keeps a set number of bundles, and can run unattended from the OPNsense cron page
 - Keeps a clone drive that was left plugged in from being mounted over the running system at startup
+- Overwrites a drive with zeros before it leaves your hands, or clears it quickly for reuse
 - Refuses drives that belong to the running system or are in use
 
 It always copies the system it is running on. To copy a clone, boot from it.
@@ -146,22 +147,22 @@ If you changed the cron action file yourself (for example to add `--recipient`),
 Set up a new clone drive. This erases it, then makes the first full copy:
 
 ```
-opn-zclone register-clone
+opn-zclone create-clone
 ```
 
 You pick the drive from a list and give it a name. To refresh it later, plug it in and run:
 
 ```
-opn-zclone run-clone
+opn-zclone refresh-clone
 ```
 
 Unplug the drive when it tells you to, and keep it somewhere safe: a clone is never encrypted, and it holds every secret the firewall has.
 
-If the clone and the system no longer have a snapshot in common, for example on a drive made by `restore-bundle`, the clone cannot be refreshed. `run-clone` then says so and offers to rebuild it from scratch. The drive is not bootable until that has finished.
+If the clone and the system no longer have a snapshot in common, for example on a drive made by `restore-bundle`, the clone cannot be refreshed. `refresh-clone` then says so and offers to rebuild it from scratch. The drive is not bootable until that has finished.
 
 ### The check after each copy
 
-Every `register-clone`, `run-clone` and `make-primary` ends with a check of the copy. The clone is first read back from the drive in full (`zpool scrub`), then compared with the snapshot that was sent, not with the running system, which has already moved on. The result fits in a few lines:
+Every `create-clone`, `refresh-clone` and `create-primary` ends with a check of the copy. The clone is first read back from the drive in full (`zpool scrub`), then compared with the snapshot that was sent, not with the running system, which has already moved on. The result fits in a few lines:
 
 ```
                SOURCE                         CLONE
@@ -202,12 +203,12 @@ It compares the clone with the firewall as it was when the clone's last copy was
 **When the internal drive has failed:** plug in the clone and choose it in the firmware's boot menu. The firewall runs from it as it was at the last refresh. To move to a new internal drive, install the drive, boot from the clone, and run:
 
 ```
-opn-zclone make-primary
+opn-zclone create-primary
 ```
 
 That copies the running clone to the new drive under the standard names and checks the copy. The old internal drive can be used again too: the command shows what is on it and asks for the drive's name as well before it erases it. Shut down, unplug the clone, and start from the new drive. If the check does not pass, keep running from the clone.
 
-Booting from a clone has been tried on a real firewall and in a virtual machine, and it came up normally. `make-primary` has been tried in the virtual machine. Try booting from your clone once before you need it, because firmware differs.
+Booting from a clone has been tried on a real firewall and in a virtual machine, and it came up normally. `create-primary` has been tried in the virtual machine. Try booting from your clone once before you need it, because firmware differs.
 
 ## Bundles
 
@@ -216,7 +217,7 @@ A bundle holds the whole system as files. There is no ZFS pool on the drive, so 
 Format a drive as a bundle store (this erases it), then make a bundle:
 
 ```
-opn-zclone init-store
+opn-zclone create-store
 opn-zclone create-bundle
 ```
 
@@ -272,7 +273,7 @@ When the drive has died:
 A bundle encrypted with a passphrase asks for it twice: once as a test before anything is erased, and again for the copy. A bundle encrypted to a key needs `--identity FILE` at the end of the second line, with the key file on another stick. Mount that stick first, on a folder you make under `/tmp`; the rest of the installer system is read-only.
 
 > [!WARNING]
-> **If the old drive is still in the firewall,** do not start with it attached. In a test, the firewall then ran the old drive's system, although it was started from the restored drive. `rescue` names such a drive before it begins and again at the end. Disconnect it, switch it off in the BIOS, or erase it with the command that `rescue` prints, in the same shell, before you shut down.
+> **If the old drive is still in the firewall,** do not start with it attached. In a test, the firewall then ran the old drive's system, although it was started from the restored drive. `rescue` names such a drive before it begins and again at the end. Disconnect it, switch it off in the BIOS, or clear it with the command that `rescue` prints, in the same shell, before you shut down. For an old built-in drive named `nda0`, that is `sh /mnt/opn-zclone clear-drive nda0`.
 
 > [!IMPORTANT]
 > **If the new firewall is a different machine,** check which network port is LAN and which is WAN before you connect the cables. OPNsense remembers ports by name, and the same name can be another socket on another board.
@@ -294,17 +295,21 @@ opn-zclone help
 opn-zclone status
 ```
 
-`help` describes every command. `status` shows the registered drives, the last runs, and whether the guard is installed.
+`opn-zclone` alone, or `opn-zclone help`, shows one screen of commands grouped by task: Clones, Bundles, Store drive, Any drive, Drive has died, and This program. `opn-zclone help COMMAND` (or `COMMAND --help`) explains one command: what it does, its options, what it erases and an example. `opn-zclone help all` prints everything. `status` shows the list of clones, the last runs, and whether the guard is installed.
+
+The command names used up to version 20261215.6 (`register-clone`, `run-clone` or `run`, `unregister-clone`, `init-store`, `make-primary`, `unmount-store`, `wipe-store` and `restore-bundle --stock`) still work. `wipe-store` and `--wipe` used to clear only the partition table and labels; they now overwrite the whole drive, which takes much longer.
 
 ## Remove
 
 opn-zclone has no uninstall command. As root, in the shell:
 
-1. Unregister each clone drive. This removes the snapshots kept on the firewall for it, which would otherwise go on using space. The drive does not have to be plugged in:
+1. Forget each clone drive. This removes the snapshots kept on the firewall for it, which would otherwise go on using space. The drive does not have to be plugged in:
 
    ```
-   opn-zclone unregister-clone
+   opn-zclone forget-clone
    ```
+
+   To erase a clone drive at the same time, plug it in and add `--wipe`, which overwrites all of it with zeros, or `--clear`, which only clears it for reuse.
 
 2. Remove the boot guard, while the command is still there:
 
@@ -324,13 +329,13 @@ opn-zclone has no uninstall command. As root, in the shell:
    service configd restart
    ```
 
-5. Remove the records opn-zclone keeps (the list of registered clone drives, the log, the version kept for `--undo`):
+5. Remove the records opn-zclone keeps (the list of clones, the log, the version kept for `--undo`):
 
    ```
    rm -r /var/db/zclone
    ```
 
-Your clone drives and your bundle store are not touched by any of this. A clone drive stays bootable; a bundle store keeps its bundles.
+Unless you add `--wipe` or `--clear`, your clone drives and your bundle store are not touched by any of this. A clone drive stays bootable; a bundle store keeps its bundles.
 
 ## Names
 
