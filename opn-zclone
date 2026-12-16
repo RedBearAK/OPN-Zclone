@@ -1448,6 +1448,11 @@ registry_write() {
 	[ ! -f "${REGISTRY}" ] || rw_old="$(awk 'END { print NR }' "${REGISTRY}")"
 	rw_ok=0
 	case "$1" in
+		remove|guid)
+			[ "$(awk -F'|' -v l="$2" -v u="${3:-}" '$1 == l && (u == "" || $2 == u) { n++ } END { print n + 0 }' "${REGISTRY}" 2>/dev/null)" = 1 ] \
+				|| die "registry entry ${2}${3:+ with rawuuid ${3}} not found exactly once in '${REGISTRY}'; registry left unchanged" ;;
+	esac
+	case "$1" in
 		add)
 			rw_want=$((rw_old + 1))
 			{ [ ! -f "${REGISTRY}" ] || cat "${REGISTRY}"; printf '%s\n' "$2"; } > "$rw_tmp" && rw_ok=1 ;;
