@@ -12,7 +12,7 @@ Common questions, such as which drives can stay plugged in and what to do when s
 > **This tool erases drives.** Every command that does so shows you the drive first and asks you to type a confirmation. Read what it shows. You use it at your own risk, and you should have a separate backup of your OPNsense configuration.
 
 > [!WARNING]
-> **Every clone, and every bundle you don't encrypt, contains all the secrets of the firewall it was made from:** the configuration, passwords and password hashes, VPN keys and certificates. Anyone who gets hold of the drive or the files can read them. Protect them as you protect the firewall itself, and erase a drive before you give it away or throw it out.
+> **Every clone, and every bundle you don't encrypt, contains all the secrets of the firewall it was made from:** the configuration, passwords and password hashes, VPN keys and certificates. Anyone who gets hold of the drive or the files can read them. Protect them as you protect the firewall itself, and overwrite or destroy a drive before you give it away or throw it out. The wipe commands of `opn-zclone` only make a drive ready for reuse; they do not remove the data for good.
 
 ## What it does
 
