@@ -10,6 +10,8 @@ Run: python3 -m unittest discover -s tests
 """
 
 import os
+import pty
+import select
 import signal
 import subprocess
 import sys
@@ -170,6 +172,40 @@ class Interrupted(BundleStore):
 
     def test_hangup_on_a_plain_bundle(self):
         self.check_cleaned(*self.interrupt(signal.SIGHUP), 129, "HUP")
+
+    def test_hangup_with_the_terminal_gone_still_cleans_up(self):
+        """An ssh session that drops: the terminal is closed before the hangup, so every message fails to write."""
+        self.mode("send", "slow")
+        started = os.path.join(self.fx, "send_started")
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(["dash", self.script, "create-bundle", self.store, "--keep", "3"],
+                                stdin=slave, stdout=slave, stderr=slave, env=self.env(), start_new_session=True)
+        os.close(slave)
+        try:
+            deadline = time.monotonic() + 20
+            while not os.path.exists(started) and proc.poll() is None and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    try:
+                        os.read(master, 65536)
+                    except OSError:
+                        pass
+            self.assertTrue(os.path.exists(started), "the send never started")
+            os.close(master)
+            os.killpg(proc.pid, signal.SIGHUP)
+            proc.wait(timeout=30)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        self.assertEqual(proc.returncode, 129)
+        self.assertEqual(sorted(os.listdir(self.bundles)), self.before, "the unfinished bundle was left")
+        self.assertEqual(self.snapshots(), [], "the one-shot snapshot was left")
+        self.assertEqual(self.flag_files(), [])
+        with open(os.path.join(self.state, "zclone.log")) as handle:
+            log = handle.read()
+        self.assertIn("INTERRUPTED (HUP, exit 129)", log)
+        self.assertIn("removed incomplete bundle", log)
+        self.assertIn("removed one-shot snapshot", log)
 
 
 class RestoreWithAge(BundleStore):

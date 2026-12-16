@@ -255,6 +255,10 @@ step() {
 
 on_exit() {
 	rc=$?
+	# Every step of the cleanup is tried, also when one fails (a message
+	# to a terminal that is gone fails, and set -e would end it there);
+	# the run still ends with the status it had.
+	set +e
 	# A second signal must not cut the cleanup short.
 	trap '' INT TERM HUP
 	ox_failed=0
