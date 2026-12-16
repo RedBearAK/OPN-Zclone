@@ -27,6 +27,14 @@
 #                                  efiboot0/gptboot0/swap0/zfs0) for a drive that will
 #                                  become the permanent internal disk; only when booted
 #                                  from a clone
+#   verify-clone [daN]             compare a registered clone with this system as it was
+#                                  when its last copy was checked (else with the newest
+#                                  snapshot both share), read from the drive (pool
+#                                  imported read-only, its snapshots read back with zfs
+#                                  send); changes nothing. register-clone, run-clone and
+#                                  make-primary print the same report after each copy,
+#                                  having scrubbed the clone first; a clone that differs
+#                                  ends the run with exit 1
 #   cleanup-clone                  unmount/export a clone pool left imported by an
 #                                  interrupted run
 #
@@ -120,6 +128,35 @@
 # Version: the VERSION line below (date-based, patch number resets to 0 each day)
 #
 # --- changelog ---
+#   20261215.5  register-clone, run-clone and make-primary end with a
+#               report that compares the clone with the snapshot that was
+#               sent, row by row (datasets and their snapshot GUIDs; the
+#               files of the dataset it starts from; OPNsense or FreeBSD
+#               version; config.xml; the EFI partition and legacy boot
+#               code as read from both drives; bootfs; fstab and loader
+#               on its own drive) and a MATCH or DIFFERENT verdict, after
+#               scrubbing the clone and importing it again read-only so
+#               it is read from the drive. A clone that differs, or one
+#               with a read, write or checksum error, ends the run with
+#               exit 1 and result=DIFFERENT in the state file, which says
+#               NOT-VERIFIED until the verification has finished; one
+#               with read errors is told to replace the drive or make
+#               the clone again. The source snapshot is mounted read-only
+#               to be read, so a boot environment that is activated but
+#               not yet started is compared as well.
+#               verify-clone gives the same report for an attached clone
+#               without changing anything, compared with the source's
+#               rows as kept by its last checked copy (facts-LABEL in the
+#               state folder), so a source that has moved on since (a boot
+#               environment deleted or activated, boot files updated) does
+#               not make a faithful clone differ; without them, with the
+#               live source. A clone that differs only in Files, or in
+#               Files and EFI boot, is told that starting it may be why.
+#               make-primary that did not pass the check says to keep
+#               using the drive the system runs from instead of how to
+#               boot from the new one. The EFI partition is recopied
+#               unless the target's own partition already holds the same
+#               bytes, instead of trusting the hash of the last run
 #   20261215.4  the script installs and updates itself: install puts it
 #               at /usr/local/sbin/opn-zclone and, on OPNsense, the boot
 #               guard and the configd action for a cron job (an action
@@ -291,7 +328,7 @@
 #
 set -eu
 
-VERSION="20261215.4"
+VERSION="20261215.5"
 
 # Constants. Nothing here identifies the source; that is discovered at
 # run time by detect_source below.
@@ -367,7 +404,19 @@ on_exit() {
 		log "FAILED (exit ${rc}) during: ${STEP}"
 		ox_failed=1
 	fi
-	rm -f "${STATE_DIR}"/.*-ok.$$ "${STATE_DIR}/.registry-new.$$" "${STATE_DIR}/.previous-new.$$" 2>/dev/null || true
+	rm -f "${STATE_DIR}"/.*-ok.$$ "${STATE_DIR}/.registry-new.$$" "${STATE_DIR}/.previous-new.$$" "${STATE_DIR}/.state-new.$$" "${STATE_DIR}/.facts-new.$$" 2>/dev/null || true
+	# verify_copy: its work folder, and a scrub it started (an export
+	# would only pause it, and the next import would carry it on).
+	# The source snapshot mounted under it is unmounted first; while it
+	# cannot be, the folder is left alone.
+	if [ -n "${VF_SRC_MNT:-}" ] && ! umount "${VF_SRC_MNT}" 2>/dev/null; then
+		msg "NOTE: '${VF_SRC_MNT}' is still mounted and was left in place; remove it with: umount '${VF_SRC_MNT}' && rm -rf '${VF_DIR}'"
+	else
+		case "${VF_DIR:-}" in */opn-zclone-verify.*) rm -rf "${VF_DIR}" ;; esac
+	fi
+	if [ -n "${SCRUBBING:-}" ] && zpool scrub -s "${SCRUBBING}" 2>/dev/null; then
+		log "stopped the scrub of ${SCRUBBING}"
+	fi
 	# install, update: a file being put in place, and the private work folder.
 	[ -z "${INSTALL_TMP:-}" ] || rm -f "${INSTALL_TMP}"
 	[ -z "${ACTION_TMP:-}" ] || rm -f "${ACTION_TMP}"
@@ -1086,16 +1135,16 @@ write_bootcode_from() {
 	gpart bootcode -b "$2" -p "$3" -i 2 "$1" >/dev/null
 }
 
-# Arguments: disk [label]. With a label, the source ESP's sha256 is compared
-# with the one recorded at that label's last run and the copy is skipped when
-# equal; the hash is left in ESP_SHA for the state file either way.
+# Argument: disk. The source ESP's sha256 is compared with that of the
+# target's ESP as it is on the drive now, and the copy is skipped only
+# when both were read and are equal; the source's hash is left in ESP_SHA
+# for the state file either way.
 copy_boot_partitions() {
-	d="$1"; lbl="${2:-}"
+	d="$1"
 	ESP_SHA="$(sha256 -q "/dev/${SRC_DISK}p${ESP_INDEX}")"
-	prev=""
-	[ -n "$lbl" ] && [ -f "${STATE_DIR}/state-${lbl}" ] && prev="$(sed -n 's/^esp_sha256=//p' "${STATE_DIR}/state-${lbl}")"
-	if [ -n "$prev" ] && [ "$prev" = "${ESP_SHA}" ]; then
-		msg "EFI system partition unchanged since last run; not recopied"
+	cb_target="$(sha256 -q "/dev/${d}p1" 2>/dev/null)" || cb_target=""
+	if [ -n "${ESP_SHA}" ] && [ "$cb_target" = "${ESP_SHA}" ]; then
+		msg "EFI system partition on ${d} is already the same as the source's; not recopied"
 	else
 		msg "Copying EFI system partition ${SRC_DISK}p${ESP_INDEX} -> ${d}p1"
 		dd if="/dev/${SRC_DISK}p${ESP_INDEX}" of="/dev/${d}p1" bs=1m status=none
@@ -1130,7 +1179,10 @@ import_clone() {
 		*) printf '%s\n' "$ic_err" >&2; return 1 ;;
 	esac
 	if [ -z "${BOOTED_NOTED:-}" ]; then
-		msg "Note: ${ic_name} has been booted and was never exported, so it is imported with -f; whatever changed on it while it ran from that drive is replaced by this run's copy."
+		# verify-clone sets IMPORT_NOTE: it imports read-only and replaces nothing.
+		ic_note="${IMPORT_NOTE:-}"
+		[ -n "$ic_note" ] || ic_note="whatever changed on it while it ran from that drive is replaced by this run's copy."
+		msg "Note: ${ic_name} has been booted and was never exported, so it is imported with -f; ${ic_note}"
 		BOOTED_NOTED=1
 	fi
 	zpool import -f "$@" -N -R "${ALTROOT}" "$ic_guid" "$ic_name" || return 1
@@ -1200,6 +1252,7 @@ rebuild_clone_pool() {
 	step "mark ${2} as being rebuilt"
 	mkdir -p "${STATE_DIR}"
 	printf 'rawuuid=%s\nstarted=%s\n' "$3" "$(date '+%Y-%m-%d %H:%M:%S')" > "$rb_pending"
+	rm -f "${STATE_DIR}/facts-${2}"    # they belong to the pool erased below
 	log "rebuild: erasing pool ${2} on ${1}p4 (rawuuid ${3}) to make it anew"
 	step "recreate pool ${2} on ${1}p4"
 	zpool labelclear -f "/dev/${1}p4" >/dev/null 2>&1 || true
@@ -1290,6 +1343,466 @@ create_target_pool() {
 	printf '%s\n' "$g"
 }
 
+# ---------------------------------------------------------------- verification
+
+# After a copy (and in verify-clone) the clone is compared with the source
+# snapshot that was sent, not with the live source, which keeps changing,
+# and the clone is read from the drive, not from memory: after the copy it
+# is scrubbed while still imported writable, then exported and imported
+# again read-only, and only then read. The report shows each side's value
+# of a few rows and "====" or "=/=" between them:
+#   Datasets     every dataset that holds the snapshot, by its name in the
+#                pool and the snapshot's GUID
+#   Files        path, type and mode, owner, group, size and mtime of every
+#                entry of the dataset the clone starts from (its live state,
+#                against the source snapshot), less what fixup_clone_root
+#                changes on purpose
+#   Version      OPNsense and FreeBSD versions in those files
+#   Settings     sha256 of conf/config.xml (OPNsense only)
+#   EFI boot     sha256 of each drive's ESP; with a legacy boot partition
+#                also the clone's boot code and pmbr against the files the
+#                script writes there
+#   Starts from  bootfs, without the pool name
+#   Uses         the fstab's EFI and swap entries are partitions of the
+#                side's own drive, and loader.conf does not name the
+#                other side's pool
+# Any read, write or checksum error, or a scrub that did not finish, makes
+# the verdict a failure as well. After a copy the source side's rows are
+# kept in STATE_DIR/facts-LABEL, which verify-clone compares with instead
+# of the source, which may have moved on since (a boot environment deleted
+# or activated, boot files updated). They are removed before the next copy
+# changes the clone, and with its state file.
+
+# A number with thousands separators: 85436 -> 85,436.
+group_digits() {
+	printf '%s\n' "$1" | awk '{ s = $1; o = ""; while (length(s) > 3) { o = "," substr(s, length(s) - 2) o; s = substr(s, 1, length(s) - 3) } print s o }'
+}
+
+# Seconds as a time for people: 440 -> 7 min 20 s.
+took_text() {
+	if [ "$1" -lt 60 ]; then printf '%s s\n' "$1"; else printf '%s min %s s\n' $(($1 / 60)) $(($1 % 60)); fi
+}
+
+# Text $1 shortened to $2 characters, its middle replaced by "~", for
+# display only; compared values are never shortened.
+fit_text() {
+	printf '%s\n' "$1" | awk -v w="$2" '{ if (length($0) <= w) { print; next } h = int((w - 1) / 2); print substr($0, 1, h) "~" substr($0, length($0) - (w - 1 - h) + 1) }'
+}
+
+# Errors of pool $1 on one short line, empty when there are none: a
+# state other than ONLINE, the highest READ, WRITE and CKSUM counts of its
+# rows, or "data errors" when only the errors: line names some.
+pool_error_text() {
+	zpool status "$1" 2>/dev/null | awk '
+		function n(v) { return (v ~ /^[0-9]+$/) ? v + 0 : 1 }
+		$1 == "state:" && $2 != "ONLINE" { st = "pool " $2 }
+		$1 == "NAME" && $3 == "READ" { cfg = 1; next }
+		$1 == "errors:" { cfg = 0; if ($0 !~ /No known data errors/) data = 1; next }
+		cfg && NF >= 5 { if (n($3) > r) r = n($3); if (n($4) > w) w = n($4); if (n($5) > c) c = n($5) }
+		END {
+			out = st
+			if (r) out = out (out ? ", " : "") r " read errors"
+			if (w) out = out (out ? ", " : "") w " write errors"
+			if (c) out = out (out ? ", " : "") c " checksum errors"
+			if (data && !r && !w && !c) out = out (out ? ", " : "") "data errors"
+			print out
+		}'
+}
+
+# Scrub pool $1 (imported writable, on disk $2) and wait for the scrub to
+# finish, with a status line every 5 seconds. Adds what went wrong to
+# VF_PROBLEM. on_exit stops a scrub still running (SCRUBBING).
+scrub_pool() {
+	sp_pool="$1"; sp_disk="$2"
+	if ! zpool scrub "$sp_pool"; then
+		VF_PROBLEM="${VF_PROBLEM}the scrub of ${sp_pool} could not be started; "
+		return 0
+	fi
+	SCRUBBING="$sp_pool"
+	msg "Reading the whole clone back from ${sp_disk}: 'zpool scrub ${sp_pool}' runs; waiting until 'zpool status' says it has finished (Ctrl-C stops the run)."
+	sp_t0="$(date +%s)"
+	while :; do
+		sp_st="$(zpool status "$sp_pool" 2>/dev/null)" || sp_st=""
+		sp_scan="$(printf '%s\n' "$sp_st" | awk '$1 == "scan:" { sub(/^ *scan: */, ""); print; exit }')"
+		case "$sp_scan" in "scrub in progress"*) ;; *) break ;; esac
+		sp_pct="$(printf '%s\n' "$sp_st" | awk '/% done/ { for (i = 1; i <= NF; i++) if ($i ~ /%,?$/) { sub(/,$/, "", $i); print $i; exit } }')"
+		msg "  scrub of ${sp_pool} on ${sp_disk}: ${sp_pct:-0%} done after $(( $(date +%s) - sp_t0 ))s; waiting for it to finish"
+		sleep 5
+	done
+	SCRUBBING=""
+	case "$sp_scan" in
+		"scrub repaired 0B "*" with 0 errors"*) msg "Scrub of ${sp_pool} finished after $(( $(date +%s) - sp_t0 ))s: ${sp_scan}" ;;
+		"scrub repaired"*) log "scrub of ${sp_pool}: ${sp_scan}"; VF_PROBLEM="${VF_PROBLEM}the scrub found errors; "; VF_READ_ERRORS=1 ;;
+		*) log "scrub of ${sp_pool}: ${sp_scan:-no scan line in zpool status}"; VF_PROBLEM="${VF_PROBLEM}the scrub did not finish; " ;;
+	esac
+	# The pool's error counts are gone once it is exported, so they are
+	# read here; what ZFS repaired from a second copy of its metadata
+	# still says that the drive gave back something else than was written.
+	sp_err="$(pool_error_text "$sp_pool")"
+	[ -z "$sp_err" ] || { VF_PROBLEM="${VF_PROBLEM}${sp_err}; "; VF_READ_ERRORS=1; }
+}
+
+# Listing of the tree at $1, one dataset only (-xdev), one line per entry:
+# mode (with type), uid, gid, size, mtime, path. On the clone's side what
+# fixup_clone_root changes on purpose is left out of both sides alike:
+# etc/fstab, the two zpool.cache files, the loader.conf files it rewrote
+# (VF_LOADER_SKIP), and the size and mtime of the directories that hold
+# them. Sorted, so that equal trees give equal text.
+tree_listing() {
+	( cd "$1" && find . -xdev -exec stat -f '%Sp %u %g %z %m %N' {} + ) | awk -v skip=" ${VF_LOADER_SKIP} " '
+		{ p = $0; for (i = 1; i <= 5; i++) sub(/^[^ ]+ /, "", p) }
+		p == "./etc/fstab" || p == "./etc/zfs/zpool.cache" || p == "./boot/zfs/zpool.cache" { next }
+		index(skip, " " p " ") { next }
+		p == "./etc" || p == "./etc/zfs" || p == "./boot/zfs" || (p == "./boot" && skip != "  ") { print $1, $2, $3, "-", "-", p; next }
+		{ print }' | LC_ALL=C sort
+}
+
+# How the fstab under root $1 places EFI and swap, as text for the Uses
+# row; $2 is "source" or a disk name (the clone's), $3 the other side's
+# pool, which loader.conf must not name.
+uses_text() {
+	ut_root="$1"; ut_own="$2"; ut_other="$3"; ut_bad=""
+	ut_efi="$(awk '$1 !~ /^#/ && $2 == "/boot/efi" { print $1; exit }' "${ut_root}/etc/fstab" 2>/dev/null)" || ut_efi=""
+	ut_swap="$(awk '$1 !~ /^#/ && $3 == "swap" { print $1; exit }' "${ut_root}/etc/fstab" 2>/dev/null)" || ut_swap=""
+	for ut_what in EFI swap; do
+		if [ "$ut_what" = EFI ]; then ut_ref="$ut_efi"; else ut_ref="$ut_swap"; fi
+		[ -n "$ut_ref" ] || continue
+		ut_disk="$(member_disk "$ut_ref" 2>/dev/null)" || ut_disk=""
+		if [ "$ut_own" = source ]; then
+			[ -n "$ut_disk" ] && is_source_disk "$ut_disk" && continue
+		else
+			[ "$ut_disk" = "$ut_own" ] && continue
+		fi
+		ut_bad="${ut_bad}${ut_bad:+, }${ut_what} ${ut_disk:-not found}"
+	done
+	for ut_f in "${ut_root}/boot/loader.conf" "${ut_root}/boot/loader.conf.local"; do
+		[ -f "$ut_f" ] && grep -q "zfs:${ut_other}/" "$ut_f" && ut_bad="${ut_bad}${ut_bad:+, }loader names ${ut_other}"
+	done
+	if [ -n "$ut_bad" ]; then printf '%s\n' "$ut_bad"; return 0; fi
+	if [ -n "$ut_efi" ] && [ -n "$ut_swap" ]; then printf 'its own EFI and swap\n'
+	elif [ -n "$ut_efi" ]; then printf 'its own EFI, no swap\n'
+	elif [ -n "$ut_swap" ]; then printf 'its own swap, no EFI\n'
+	else printf 'no EFI or swap entry\n'; fi
+}
+
+# The first $2 bytes of device $1, read whole sectors at a time.
+device_head() {
+	set -- "$1" "$2" $(diskinfo "$1" | awk '{ print $2 }')
+	dd if="$1" bs="$3" count=$(( ($2 + $3 - 1) / $3 )) 2>/dev/null | head -c "$2"
+}
+
+# sha256 of the legacy boot code the script writes: gptzfsboot and the
+# part of pmbr that gpart puts in the first sector.
+legacy_boot_sha() {
+	printf '%s %s\n' "$(sha256 -q /boot/gptzfsboot)" "$(head -c 446 /boot/pmbr | sha256 -q)"
+}
+
+# One side's rows, "row<TAB>shown<TAB>compared" lines in VF_DIR/SIDE.facts,
+# and its listing in VF_DIR/SIDE.files. Arguments: side (source or clone)
+# pool snapshot root_dir disk_or_source other_pool
+side_facts() {
+	sf_side="$1"; sf_pool="$2"; sf_snap="$3"; sf_root="$4"; sf_own="$5"; sf_other="$6"
+	sf_out="${VF_DIR}/${sf_side}.facts"
+	sf_legacy=""
+	: > "$sf_out"
+	# Datasets: name in the pool, GUID of the snapshot, mountpoint and
+	# canmount, for each dataset that holds the snapshot. The clone's
+	# mountpoints are shown under the altroot, which is taken off.
+	sf_alt=""
+	[ "$sf_side" = source ] || sf_alt="${ALTROOT}"
+	zfs get -H -o name,property,value -t filesystem,volume -r mountpoint,canmount "$sf_pool" > "${VF_DIR}/${sf_side}.props" 2>/dev/null || : > "${VF_DIR}/${sf_side}.props"
+	zfs list -H -o name,guid -t snapshot -r "$sf_pool" | awk -F'\t' -v s="@${sf_snap}" -v p="$sf_pool" -v alt="$sf_alt" -v props="${VF_DIR}/${sf_side}.props" '
+		BEGIN {
+			while ((getline l < props) > 0) {
+				split(l, f, "\t"); v = f[3]
+				if (alt != "" && f[2] == "mountpoint") { if (v == alt) v = "/"; else if (index(v, alt "/") == 1) v = substr(v, length(alt) + 1) }
+				pr[f[1], f[2]] = v
+			}
+		}
+		length($1) > length(s) && substr($1, length($1) - length(s) + 1) == s {
+			ds = substr($1, 1, length($1) - length(s)); n = substr(ds, length(p) + 1)
+			print (n == "" ? "/" : n) "\t" $2 "\t" pr[ds, "mountpoint"] "\t" pr[ds, "canmount"] }' \
+		| LC_ALL=C sort > "${VF_DIR}/${sf_side}.datasets"
+	printf 'Datasets\t%s\t%s\n' "$(awk 'END { print NR }' "${VF_DIR}/${sf_side}.datasets")" "$(sha256 -q "${VF_DIR}/${sf_side}.datasets")" >> "$sf_out"
+	# Files
+	if [ -n "$sf_root" ] && tree_listing "$sf_root" > "${VF_DIR}/${sf_side}.files" && [ -s "${VF_DIR}/${sf_side}.files" ]; then
+		sf_n="$(awk 'END { print NR }' "${VF_DIR}/${sf_side}.files")"
+		sf_b="$(awk '$1 ~ /^-/ { t += $4 } END { printf "%d\n", t }' "${VF_DIR}/${sf_side}.files")"
+		printf 'Files\t%s (%s)\t%s\n' "$(group_digits "$sf_n")" "$(human_bytes "$sf_b")" "$(sha256 -q "${VF_DIR}/${sf_side}.files")" >> "$sf_out"
+	else
+		: > "${VF_DIR}/${sf_side}.files"
+		printf 'Files\tcould not be read\tunreadable %s\n' "$sf_side" >> "$sf_out"
+		sf_root=""
+	fi
+	# Version
+	sf_opn=""; sf_fbsd=""
+	if [ -n "$sf_root" ]; then
+		sf_core="${sf_root}/usr/local/opnsense/version/core"
+		[ -f "$sf_core" ] && sf_opn="$(sed -n 's/^ *"product_name": *"\([^"]*\)".*/\1/p' "$sf_core") $(sed -n 's/^ *"product_version": *"\([^"]*\)".*/\1/p' "$sf_core")"
+		sf_fbsd="$(sed -n 's/^USERLAND_VERSION="\([^"]*\)"$/\1/p' "${sf_root}/bin/freebsd-version" 2>/dev/null)" || sf_fbsd=""
+	fi
+	if [ -n "$sf_opn" ]; then sf_show="$sf_opn"; elif [ -n "$sf_fbsd" ]; then sf_show="FreeBSD ${sf_fbsd}"; else sf_show="unknown"; fi
+	printf 'Version\t%s\t%s|%s\n' "$sf_show" "$sf_opn" "$sf_fbsd" >> "$sf_out"
+	# Settings, on OPNsense
+	if is_opnsense; then
+		sf_cfg="$(sha256 -q "${sf_root:-/nonexistent}/conf/config.xml" 2>/dev/null)" || sf_cfg=""
+		if [ -n "$sf_cfg" ]; then printf 'Settings\tconfig.xml %.8s\t%s\n' "$sf_cfg" "$sf_cfg" >> "$sf_out"
+		else printf 'Settings\tno config.xml\tnone %s\n' "$sf_side" >> "$sf_out"; fi
+	fi
+	# EFI boot, read from the drives. On the clone the boot code is read
+	# for the length the copy wrote (VF_BOOT_BYTES, recorded with it).
+	if [ "$sf_side" = source ]; then
+		sf_esp="$(sha256 -q "/dev/${SRC_DISK}p${ESP_INDEX}" 2>/dev/null)" || sf_esp=""
+		[ -z "${BOOT_INDEX}" ] || sf_legacy="$(legacy_boot_sha)"
+	else
+		sf_esp="$(sha256 -q "/dev/${sf_own}p1" 2>/dev/null)" || sf_esp=""
+		[ -z "${BOOT_INDEX}" ] || sf_legacy="$(device_head "/dev/${sf_own}p2" "${VF_BOOT_BYTES:-$(wc -c < /boot/gptzfsboot)}" | sha256 -q) $(device_head "/dev/${sf_own}" 446 | sha256 -q)"
+	fi
+	sf_show="$(printf '%.8s' "${sf_esp:-unreadable}")"
+	[ -z "${BOOT_INDEX}" ] || sf_show="${sf_show}, BIOS $(printf '%s\n' "$sf_legacy" | sha256 -q | cut -c1-4)"
+	printf 'EFI boot\t%s\t%s %s\n' "$sf_show" "${sf_esp:-unreadable ${sf_side}}" "${sf_legacy:-}" >> "$sf_out"
+	# Starts from
+	sf_bfs="$(zpool get -H -o value bootfs "$sf_pool" 2>/dev/null)" || sf_bfs=""
+	sf_bfs="${sf_bfs#"${sf_pool}"/}"
+	printf 'Starts from\t%s\t%s\n' "${sf_bfs:--}" "${sf_bfs:--}" >> "$sf_out"
+	# Uses
+	if [ -n "$sf_root" ]; then sf_uses="$(uses_text "$sf_root" "$sf_own" "$sf_other")"; else sf_uses="could not be read"; fi
+	printf 'Uses\t%s\t%s\n' "$sf_uses" "$sf_uses" >> "$sf_out"
+}
+
+# The report: two header lines, a row per fact, the verdict. Arguments:
+# source_text clone_text read_text files_hint clone_pool. VF_DIFFERS and
+# VF_PROBLEM say what differs and what went wrong reading the clone;
+# VF_READ_ERRORS is 1 when the drive gave errors.
+print_report() {
+	if [ "${VF_COLOR:-0}" -eq 1 ]; then
+		pr_green="$(printf '\033[32m')"; pr_red="$(printf '\033[31m')"; pr_off="$(printf '\033[0m')"
+	else
+		pr_green=""; pr_red=""; pr_off=""
+	fi
+	msg "$(printf '%15s%-31s%s' '' SOURCE CLONE)"
+	msg "$(printf '%15s%-31s%s' '' "$(fit_text "$1" 30)" "$(fit_text "$2" 34)")"
+	awk -F'\t' -v g="$pr_green" -v r="$pr_red" -v o="$pr_off" '
+		function fit(t, w,  h) { if (length(t) <= w) return t; h = int((w - 1) / 2); return substr(t, 1, h) "~" substr(t, length(t) - (w - 1 - h) + 1) }
+		NR == FNR { sv[$1] = $2; sc[$1] = $3; next }
+		{ mark = (sc[$1] == $3) ? g "====" o : r "=/=" o " "
+		  printf "  %-13s%-24s%s   %s\n", $1, fit(sv[$1], 23), mark, fit($2, 34) }' \
+		"${VF_DIR}/source.facts" "${VF_DIR}/clone.facts"
+	pr_rows="$(awk 'END { print NR }' "${VF_DIR}/clone.facts")"
+	if [ -z "${VF_DIFFERS}" ] && [ -z "${VF_PROBLEM}" ]; then
+		pr_word="MATCH"; pr_color="$pr_green"
+		pr_text="${pr_rows} of ${pr_rows} the same. ${3}, 0 errors."
+	else
+		pr_color="$pr_red"
+		if [ -n "${VF_DIFFERS}" ]; then
+			pr_word="DIFFERENT"
+			pr_n="$(printf '%s\n' "${VF_DIFFERS}" | awk -F', ' '{ print NF }')"
+			if [ "$pr_n" -eq 1 ]; then pr_text="1 of ${pr_rows} differs: ${VF_DIFFERS}."; else pr_text="${pr_n} of ${pr_rows} differ: ${VF_DIFFERS}."; fi
+			[ -z "${VF_PROBLEM}" ] || pr_text="${pr_text} Reading the clone back: ${VF_PROBLEM%; }."
+		else
+			pr_word="FAILED"
+			pr_text="${pr_rows} of ${pr_rows} the same, but reading the clone back: ${VF_PROBLEM%; }."
+		fi
+		pr_text="${pr_text}${4:+ ${4}}"
+		# A drive that gave read, write or checksum errors: the way out.
+		if [ "${VF_READ_ERRORS:-0}" -eq 1 ]; then
+			if [ "$5" = "${STOCK_POOL}" ]; then pr_text="${pr_text} Replace the drive, or run make-primary again."
+			else pr_text="${pr_text} Replace the drive, or erase it and make the clone again: unregister-clone --wipe, then register-clone."; fi
+		fi
+		pr_text="${pr_text} Do not rely on this clone."
+	fi
+	printf '\n'
+	# Wrapped at 78 columns, counted without the color codes.
+	printf '%s\n' "$pr_text" | awk -v word="$pr_word" -v c="$pr_color" -v o="$pr_off" '{
+		n = split($0, w, " "); line = "  " c word o " "; len = 2 + length(word) + 1
+		for (i = 1; i <= n; i++) {
+			if (len + 1 + length(w[i]) > 78) { print line; line = "   "; len = 3 }
+			line = line " " w[i]; len += 1 + length(w[i])
+		}
+		print line }'
+	[ -z "${VF_FILES_NOTE:-}" ] || msg "  ${VF_FILES_NOTE}"
+	if [ -s "${VF_DIR}/source.files" ] && [ -s "${VF_DIR}/clone.files" ] && ! cmp -s "${VF_DIR}/source.files" "${VF_DIR}/clone.files"; then
+		awk 'function name(l,  p, i) { p = l; for (i = 1; i <= 5; i++) sub(/^[^ ]+ /, "", p); return p }
+			NR == FNR { s[name($0)] = $0; next }
+			{ p = name($0); c[p] = 1
+			  if (!(p in s)) { print p "\tonly on the clone"; next }
+			  if (s[p] == $0) next
+			  split(s[p], f, " "); d = ""
+			  if (f[1] != $1) d = d ", mode"; if (f[2] != $2) d = d ", owner"; if (f[3] != $3) d = d ", group"
+			  if (f[4] != $4) d = d ", size"; if (f[5] != $5) d = d ", mtime"
+			  print p "\t" substr(d, 3) " differ" }
+			END { for (p in s) if (!(p in c)) print p "\tonly on the source" }' \
+			"${VF_DIR}/source.files" "${VF_DIR}/clone.files" | LC_ALL=C sort > "${VF_DIR}/differ"
+		pr_nd="$(awk 'END { print NR }' "${VF_DIR}/differ")"
+		if [ "$pr_nd" -gt 5 ]; then msg "  Files that differ: $(group_digits "$pr_nd"), the first 5:"; else msg "  Files that differ:"; fi
+		head -n 5 "${VF_DIR}/differ" | while IFS="$(printf '\t')" read -r pr_path pr_how; do
+			msg "    $(fit_text "${pr_path#./}" 50)  ${pr_how}"
+		done
+	fi
+}
+
+# Compares the clone pool $2 on disk $1 (GUID $3) with the source's
+# snapshot $4 and prints the report. $5 is "copied" right after a copy
+# (the pool is imported writable: it is scrubbed, exported and imported
+# again read-only) or "check" (verify-clone: imported read-only already;
+# the snapshot is read back with zfs send to /dev/null instead, since a
+# read-only pool cannot be scrubbed). Leaves the pool exported. Sets
+# VF_DIFFERS and VF_PROBLEM; VERIFY_OK is 1 when both are empty;
+# VF_TOOK is how long it took.
+# $6, a facts file (STATE_DIR/facts-LABEL): after a copy, where the source
+# side's rows are kept, with what reading the clone the same way later
+# needs; in verify-clone, those recorded facts, used instead of reading
+# the source, which may have moved on since (a boot environment deleted
+# or activated, its boot files updated). The caller passes it only when
+# it belongs to snapshot $4.
+verify_copy() {
+	vf_d="$1"; vf_pool="$2"; vf_guid="$3"; vf_snap="$4"; vf_how="$5"; vf_facts="${6:-}"
+	VF_PROBLEM=""; VF_DIFFERS=""; VERIFY_OK=0; VF_READ_ERRORS=0; VF_FILES_NOTE=""
+	vf_t0="$(date +%s)"
+	if [ "$vf_how" = copied ]; then
+		msg ""
+		msg "The copy is complete. Now checking it; this can take several minutes on a slow drive."
+		step "verify: scrub ${vf_pool} on ${vf_d}"
+		scrub_pool "$vf_pool" "$vf_d"
+		step "verify: export ${vf_pool} and import it read-only"
+		export_clone "$vf_pool"
+		import_clone "$vf_guid" "$vf_pool" -o readonly=on || die "cannot import ${vf_pool} read-only from ${vf_d} to compare it with ${POOL}"
+		vf_read="Whole clone read back from the drive"
+	else
+		step "verify: read ${vf_pool}@${vf_snap} back from ${vf_d}"
+		# zpool list says 0 allocated for a pool imported read-only.
+		vf_est="$(zfs get -Hp -o value used "$vf_pool" 2>/dev/null | awk '{ printf "%d\n", $1 + 0 }')"
+		msg "Reading ${vf_pool}@${vf_snap} back from ${vf_d} (zfs send to /dev/null): about $(human_bytes "${vf_est:-0}")"
+		vf_flag="${STATE_DIR}/.readback-ok.$$"
+		mkdir -p "${STATE_DIR}"
+		rm -f "$vf_flag"
+		{ if zfs send -v -P -R -c "${vf_pool}@${vf_snap}" 2>&3 > /dev/null; then : > "$vf_flag"; fi; } 3>&1 | send_progress "${vf_est:-0}"
+		[ -e "$vf_flag" ] || VF_PROBLEM="${VF_PROBLEM}zfs send stopped (see above); "
+		rm -f "$vf_flag"
+		vf_read="Snapshots read back from the drive"
+	fi
+	VF_DIR="$(mktemp -d "${TMPDIR:-/tmp}/opn-zclone-verify.XXXXXX")" || die "cannot make a temporary folder in '${TMPDIR:-/tmp}'"
+	vf_sroot="${VF_DIR}/source"
+	mkdir -p "$vf_sroot"
+	: > "${VF_DIR}/source.files"
+	if [ "$vf_how" = check ] && [ -n "$vf_facts" ]; then
+		# The source as it was when the copy was checked; it is not read.
+		vf_recorded=1
+		vf_spool="$(sed -n 's/^source_pool=//p' "$vf_facts")"
+		vf_sbfs="$(sed -n 's/^source_bootfs=//p' "$vf_facts")"
+		VF_LOADER_SKIP="$(sed -n 's/^loader_skip=//p' "$vf_facts")"
+		VF_BOOT_BYTES="$(sed -n 's/^boot_bytes=//p' "$vf_facts")"
+		sed '1,/^--facts--$/d' "$vf_facts" > "${VF_DIR}/source.facts"
+		step "verify: compare ${vf_pool} on ${vf_d} with ${vf_spool}@${vf_snap} as recorded"
+		msg "Comparing ${vf_pool} on ${vf_d} with ${vf_spool}@${vf_snap}, as it was recorded when the copy was checked"
+	else
+		vf_recorded=0
+		vf_spool="${POOL}"
+		VF_BOOT_BYTES=""
+		[ -z "${BOOT_INDEX}" ] || VF_BOOT_BYTES="$(wc -c < /boot/gptzfsboot | tr -d ' ')"
+		step "verify: compare ${vf_pool} on ${vf_d} with ${POOL}@${vf_snap}"
+		msg "Comparing ${vf_pool} on ${vf_d} with ${POOL}@${vf_snap}"
+		# Source: the snapshot of the dataset it starts from, mounted
+		# read-only in the work folder, which also serves a boot environment
+		# that is activated but not yet started (and so not mounted).
+		# on_exit unmounts it if the run stops before the umount below.
+		vf_sbfs="$(zpool get -H -o value bootfs "${POOL}")"
+		if mount -t zfs -o ro "${vf_sbfs}@${vf_snap}" "$vf_sroot"; then VF_SRC_MNT="$vf_sroot"; else vf_sroot=""; fi
+		# The loader.conf files fixup_clone_root rewrote are left out of Files.
+		VF_LOADER_SKIP=""
+		for vf_f in boot/loader.conf boot/loader.conf.local; do
+			[ -n "$vf_sroot" ] && [ -f "${vf_sroot}/${vf_f}" ] && grep -q "zfs:${POOL}/" "${vf_sroot}/${vf_f}" && VF_LOADER_SKIP="${VF_LOADER_SKIP} ./${vf_f}"
+		done
+		side_facts source "${POOL}" "$vf_snap" "$vf_sroot" source "$vf_pool"
+		if [ -n "${VF_SRC_MNT:-}" ]; then
+			umount "${VF_SRC_MNT}" || die "cannot unmount the source snapshot at '${VF_SRC_MNT}'"
+			VF_SRC_MNT=""
+		fi
+	fi
+	# Clone: the live dataset it starts from, mounted read-only.
+	vf_cbfs="$(zpool get -H -o value bootfs "$vf_pool")"
+	vf_croot=""
+	if zfs mount "$vf_cbfs" 2>/dev/null; then vf_croot="${ALTROOT}"; fi
+	side_facts clone "$vf_pool" "$vf_snap" "$vf_croot" "$vf_d" "$vf_spool"
+	[ -z "$vf_croot" ] || zfs unmount "$vf_cbfs" 2>/dev/null || true
+	vf_err="$(pool_error_text "$vf_pool")"
+	case "; ${VF_PROBLEM}" in *"; ${vf_err}; "*) vf_err="" ;; esac
+	[ -z "$vf_err" ] || { VF_PROBLEM="${VF_PROBLEM}${vf_err}; "; VF_READ_ERRORS=1; }
+	step "verify: export ${vf_pool}"
+	# Right after its files were read, the export can fail with "pool is
+	# busy" for a moment (seen on FreeBSD 15.1 after a read-only mount was
+	# unmounted); it is tried again every second, and the last try's error
+	# ends the run.
+	vf_try=1
+	until zpool export "$vf_pool" 2>/dev/null; do
+		[ "$vf_try" -ne 1 ] || msg "Waiting for ${vf_pool} to be exported: it is busy right after being read; trying again every second for up to 30 s"
+		vf_try=$((vf_try + 1))
+		[ "$vf_try" -lt 30 ] || { export_clone "$vf_pool"; break; }
+		sleep 1
+	done
+	[ "${IMPORTED_POOL:-}" != "$vf_pool" ] || IMPORTED_POOL=""
+	vf_when="$(printf '%s\n' "$vf_snap" | awk '{ t = substr($0, length($0) - 13); split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", m, " ")
+		if (t ~ /^[0-9]+$/) printf "%d %s %s:%s\n", substr(t, 7, 2), m[substr(t, 5, 2) + 0], substr(t, 9, 2), substr(t, 11, 2) }')"
+	VF_DIFFERS="$(awk -F'\t' 'NR == FNR { v[$1] = $3; next } v[$1] != $3 { printf "%s%s", (n++ ? ", " : ""), $1 }' \
+		"${VF_DIR}/source.facts" "${VF_DIR}/clone.facts")"
+	# With recorded facts the source's files are read only to name the
+	# ones that differ, from the recorded dataset's snapshot if it is still
+	# there: under its name, or found by its GUID where a boot environment
+	# that was activated since (and so promoted) took it over. GUIDs are
+	# compared as text: as numbers, awk would round them.
+	if [ "$vf_recorded" -eq 1 ]; then
+		case ", ${VF_DIFFERS}," in *", Files,"*)
+			vf_sname="${vf_sbfs}@${vf_snap}"
+			vf_sguid="$(sed -n 's/^source_bootfs_guid=//p' "$vf_facts")"
+			zfs list -H -o name "$vf_sname" >/dev/null 2>&1 || vf_sname="$(zfs list -H -o name,guid -t snapshot -r "$vf_spool" 2>/dev/null | awk -F'\t' -v g="$vf_sguid" 'g != "" && ($2 "") == (g "") { print $1; exit }')"
+			if [ -n "$vf_sname" ] && mount -t zfs -o ro "$vf_sname" "$vf_sroot" 2>/dev/null; then
+				VF_SRC_MNT="$vf_sroot"
+				tree_listing "$vf_sroot" > "${VF_DIR}/source.files" || : > "${VF_DIR}/source.files"
+				umount "${VF_SRC_MNT}" || die "cannot unmount the source snapshot at '${VF_SRC_MNT}'"
+				VF_SRC_MNT=""
+			fi
+			[ -s "${VF_DIR}/source.files" ] || VF_FILES_NOTE="Files that differ cannot be named: the source no longer has the snapshot."
+		;; esac
+	fi
+	if [ -z "${VF_DIFFERS}" ] && [ -z "${VF_PROBLEM}" ]; then
+		VERIFY_OK=1
+		log "verify: ${vf_pool} on ${vf_d} is the same as ${vf_spool}@${vf_snap} ($(( $(date +%s) - vf_t0 ))s)"
+	else
+		log "verify: ${vf_pool} on ${vf_d} differs from ${vf_spool}@${vf_snap} ($(( $(date +%s) - vf_t0 ))s): ${VF_DIFFERS:-no row}${VF_PROBLEM:+; reading back: ${VF_PROBLEM%; }}"
+	fi
+	# The source side's facts are kept with the copy, for verify-clone;
+	# only when the source was read whole.
+	if [ "$vf_how" = copied ] && [ -n "$vf_facts" ] && [ -n "$vf_sroot" ]; then
+		{
+			printf 'snapshot=%s\n' "$vf_snap"
+			printf 'source_pool=%s\n' "${POOL}"
+			printf 'source_bootfs=%s\n' "$vf_sbfs"
+			printf 'source_bootfs_guid=%s\n' "$(zfs get -H -o value guid "${vf_sbfs}@${vf_snap}" 2>/dev/null)"
+			printf 'boot_bytes=%s\n' "${VF_BOOT_BYTES}"
+			printf 'loader_skip=%s\n' "${VF_LOADER_SKIP}"
+			printf '%s\n' '--facts--'
+			cat "${VF_DIR}/source.facts"
+		} > "${STATE_DIR}/.facts-new.$$"
+		mv -f "${STATE_DIR}/.facts-new.$$" "$vf_facts"
+	fi
+	VF_TOOK="$(took_text $(( $(date +%s) - vf_t0 )))"
+	# A clone that has been started changes its files, and its EFI
+	# partition is marked as in use; when nothing else differs, say so.
+	vf_hint=""
+	if [ "$vf_how" = check ]; then
+		case "${VF_DIFFERS}" in "Files"|"Files, EFI boot")
+			vf_hint="A clone that has been started since its copy differs in Files, and can differ in EFI boot (its EFI partition is marked as in use); that alone may be why." ;;
+		esac
+	fi
+	# The caller prints VF_REPORT where it belongs; colors are decided
+	# here, where stdout is still the terminal.
+	VF_COLOR=0
+	[ ! -t 1 ] || [ -n "${NO_COLOR:-}" ] || VF_COLOR=1
+	VF_REPORT="$(print_report "$(fit_text "$vf_spool" $((28 - ${#vf_when})))${vf_when:+, ${vf_when}}" "${vf_pool} on ${vf_d}" "$vf_read" "$vf_hint" "$vf_pool")"
+	rm -rf "${VF_DIR}"
+	VF_DIR=""
+}
+
 # The replication cycle: import, snapshot, send (incremental when a common
 # base exists), set bootfs, fix up the root dataset, copy boot partitions,
 # prune, export. Arguments: disk label pool_guid
@@ -1330,6 +1843,10 @@ clone_cycle() {
 			msg "Full send of ${POOL}@${snap} (first run for this drive): about $(human_bytes "$est")"
 		fi
 	fi
+	# The clone changes from here on, so the last run's result no longer holds.
+	t1="$t0"; alloc=0
+	rm -f "${STATE_DIR}/facts-${lbl}"
+	write_clone_state NOT-VERIFIED "the copy did not finish"
 	send_to_pool "$est" "$lbl" "$@"
 	zfs list -H -o name -t snapshot "${lbl}@${snap}" >/dev/null 2>&1 || die "receive did not produce ${lbl}@${snap}"
 
@@ -1340,49 +1857,67 @@ clone_cycle() {
 	fixup_clone_root "$bfs" "$lbl" "${lbl}-efi" "${lbl}-swap"
 
 	step "copy boot partitions to ${d}"
-	copy_boot_partitions "$d" "$lbl"
+	copy_boot_partitions "$d"
 
 	step "prune snapshots"
 	prune_snapshots "$lbl" "$lbl"
 	prune_snapshots "${POOL}" "$lbl"
 
 	alloc="$(zpool list -Hp -o allocated "$lbl")"
-
-	step "export ${lbl}"
-	export_clone "$lbl"
-	sync
-
 	t1="$(date +%s)"
-	mkdir -p "${STATE_DIR}"
-	{
-		printf 'label=%s\n' "$lbl"
-		printf 'device=%s\n' "$d"
-		printf 'ident=%s\n' "$(disk_ident "$d")"
-		printf 'clone_pool_guid=%s\n' "$guid"
-		printf 'bootfs=%s\n' "$bfs"
-		printf 'snapshot=%s\n' "$snap"
-		printf 'base_snapshot=%s\n' "${base:-none (full send)}"
-		printf 'started=%s\n' "$started"
-		printf 'finished=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
-		printf 'elapsed_seconds=%s\n' "$((t1 - t0))"
-		printf 'clone_allocated_bytes=%s\n' "$alloc"
-		printf 'esp_sha256=%s\n' "${ESP_SHA}"
-		printf 'result=OK\n'
-		printf 'zclone_version=%s\n' "${VERSION}"
-	} > "${STATE_DIR}/state-${lbl}"
+
+	# Until the verification has finished, the state says the copy is
+	# not verified, so a stop in between never leaves result=OK.
+	write_clone_state NOT-VERIFIED "the copy finished; its verification did not"
+	verify_copy "$d" "$lbl" "$guid" "$snap" copied "${STATE_DIR}/facts-${lbl}"
+	sync
+	if [ "${VERIFY_OK}" -eq 1 ]; then
+		write_clone_state OK "the same as ${POOL}@${snap}, read back without errors"
+	else
+		write_clone_state DIFFERENT "${VF_DIFFERS:+differs: ${VF_DIFFERS}}${VF_DIFFERS:+${VF_PROBLEM:+; }}${VF_PROBLEM:+reading back: ${VF_PROBLEM%; }}"
+	fi
 
 	log "cycle complete: label=${lbl} snapshot=${snap} elapsed=$((t1 - t0))s"
 	step "done"
 	if [ -n "$base" ]; then kind="incremental from @${base}"; else kind="full copy"; fi
 	msg ""
 	msg "==> ${lbl} on ${d}: ${kind}, now at @${snap} (pool ${lbl}, bootfs ${bfs})"
-	msg "    $(human_bytes "$alloc") on the clone, $((t1 - t0))s, pool exported, nothing mounted."
+	msg "    $(human_bytes "$alloc") on the clone, copied in $(took_text $((t1 - t0))), checked in ${VF_TOOK}; pool exported, nothing mounted."
+	msg ""
+	msg "${VF_REPORT}"
+	msg ""
 	if is_opnsense; then
 		msg "    DISCONNECT ${d} NOW. A clone drive left attached is imported over the running system at the next boot."
 	else
 		msg "    DISCONNECT ${d} NOW."
 	fi
 	msg "    'opn-zclone run-clone' refreshes it next time; a copy that may stay attached is a bundle ('opn-zclone create-bundle')."
+	[ "${VERIFY_OK}" -eq 1 ] || die "${lbl} on ${d} is not the same as ${POOL}@${snap} (see the report above)"
+}
+
+# The state file of clone_cycle's drive, written whole under a temporary
+# name and renamed. Arguments: result (OK, DIFFERENT or NOT-VERIFIED) and
+# a line on the verification. Uses clone_cycle's variables.
+write_clone_state() {
+	mkdir -p "${STATE_DIR}"
+	{
+		printf 'label=%s\n' "$lbl"
+		printf 'device=%s\n' "$d"
+		printf 'ident=%s\n' "$(disk_ident "$d")"
+		printf 'clone_pool_guid=%s\n' "$guid"
+		printf 'bootfs=%s\n' "${bfs:-}"
+		printf 'snapshot=%s\n' "$snap"
+		printf 'base_snapshot=%s\n' "${base:-none (full send)}"
+		printf 'started=%s\n' "$started"
+		printf 'finished=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+		printf 'elapsed_seconds=%s\n' "$((t1 - t0))"
+		printf 'clone_allocated_bytes=%s\n' "$alloc"
+		printf 'esp_sha256=%s\n' "${ESP_SHA:-}"
+		printf 'result=%s\n' "$1"
+		printf 'verified=%s\n' "$2"
+		printf 'zclone_version=%s\n' "${VERSION}"
+	} > "${STATE_DIR}/.state-new.$$"
+	mv -f "${STATE_DIR}/.state-new.$$" "${STATE_DIR}/state-${lbl}"
 }
 
 # ---------------------------------------------------------------- commands
@@ -1485,7 +2020,7 @@ cmd_register() {
 
 	set -- $(disk_geometry "$d")
 	mkdir -p "${STATE_DIR}"
-	rm -f "${STATE_DIR}/rebuild-${lbl}"    # a rebuild marker of an earlier drive with this label
+	rm -f "${STATE_DIR}/rebuild-${lbl}" "${STATE_DIR}/facts-${lbl}"    # left by an earlier drive with this label
 	printf '%s|%s|%s|%s|%s|%s\n' "$lbl" "$uuid" "$guid" "$(disk_ident "$d")" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${REGISTRY}"
 	log "register: ${lbl} rawuuid=${uuid} pool_guid=${guid} ident=$(disk_ident "$d")"
 
@@ -1628,7 +2163,7 @@ cmd_unregister() {
 	done
 	grep -v "^${lbl}|" "${REGISTRY}" > "${REGISTRY}.tmp" || true
 	mv "${REGISTRY}.tmp" "${REGISTRY}"
-	rm -f "${STATE_DIR}/state-${lbl}" "${STATE_DIR}/rebuild-${lbl}"
+	rm -f "${STATE_DIR}/state-${lbl}" "${STATE_DIR}/rebuild-${lbl}" "${STATE_DIR}/facts-${lbl}"
 	log "unregister: ${lbl} removed from registry"
 	step "done"
 }
@@ -1703,27 +2238,87 @@ cmd_primary() {
 	step "copy boot partitions to ${d}"
 	copy_boot_partitions "$d"
 
-	step "remove one-shot snapshot"
-	zfs destroy -r "${STOCK_POOL}@${snap}"
-	zfs destroy -r "${POOL}@${snap}"
-	ONESHOT_SNAP=""
-
 	alloc="$(zpool list -Hp -o allocated "${STOCK_POOL}")"
+	t1="$(date +%s)"
+
+	# Compared while the one-shot snapshot is still on both sides; the
+	# pool is then imported once more to remove it there.
+	verify_copy "$d" "${STOCK_POOL}" "$guid" "$snap" copied
+
+	step "remove one-shot snapshot"
+	import_clone "$guid" "${STOCK_POOL}" || die "cannot import ${STOCK_POOL} from ${d} again to remove its snapshot @${snap}"
+	zfs destroy -r "${STOCK_POOL}@${snap}"
 	step "export ${STOCK_POOL}"
 	export_clone "${STOCK_POOL}"
+	zfs destroy -r "${POOL}@${snap}"
+	ONESHOT_SNAP=""
 	sync
 
-	t1="$(date +%s)"
 	log "primary complete: drive=${d} pool=${STOCK_POOL} guid=${guid} elapsed=$((t1 - t0))s"
 	step "done"
 	msg ""
-	msg "==> ${d} is now a stock-named copy: pool ${STOCK_POOL}, bootfs ${bfs}, $(human_bytes "$alloc"), $((t1 - t0))s."
+	msg "==> ${d} is now a stock-named copy: pool ${STOCK_POOL}, bootfs ${bfs}, $(human_bytes "$alloc"), copied in $(took_text $((t1 - t0))), checked in ${VF_TOOK}."
+	msg ""
+	msg "${VF_REPORT}"
+	msg ""
+	if [ "${VERIFY_OK}" -ne 1 ]; then
+		msg "    ${d} did not pass the check. Keep using the drive the system runs from now (${POOL}); do not boot from ${d}."
+		die "${STOCK_POOL} on ${d} is not the same as ${POOL}@${snap} (see the report above)"
+	fi
 	msg "    Shut down, DISCONNECT the drive you booted from (${POOL}) or set the firmware to boot ${d} first, then boot."
 	if is_opnsense; then
 		msg "    Booted from ${d}, the old drive is a normal clone target; two attached clones overlay each other at boot."
 	else
 		msg "    Booted from ${d}, the old drive is a normal clone target."
 	fi
+}
+
+# verify-clone: compare a registered clone with the facts kept when its
+# last copy was checked, or without them with the newest snapshot it
+# shares with the running system, reading it from the drive; nothing on
+# either side is changed (the pool is imported read-only).
+cmd_verify() {
+	[ $# -le 1 ] || usage
+	assert_source_ok
+	if [ $# -eq 1 ]; then d="$1"; else choose_run_disk; d="${PICK}"; fi
+	disk_exists "$d" || die "no such disk: $d"
+	is_source_disk "$d" && die "${d} is a member of ${POOL}; refusing"
+	assert_not_in_use "$d"
+	identify_clone_disk "$d"
+	lbl="${LBL}"
+	log "verify start: opn-zclone ${VERSION} drive=${d} label=${lbl} pool_guid=${GUID}"
+	step "import ${lbl} read-only"
+	IMPORT_NOTE="it is only read, and nothing on it is changed."
+	import_clone "${GUID}" "$lbl" -o readonly=on || die "cannot import pool ${lbl} (GUID ${GUID}) from ${d}; 'zpool import' lists the pools it can see"
+	# The facts kept when the copy was checked are used when they belong to
+	# the clone's newest snapshot, which the source may no longer have.
+	cv_facts="${STATE_DIR}/facts-${lbl}"
+	snap=""
+	if [ -f "$cv_facts" ]; then
+		cv_snap="$(sed -n 's/^snapshot=//p' "$cv_facts")"
+		cv_newest="$(zfs list -H -o name -t snapshot -d 1 "$lbl" 2>/dev/null | sed -n "s/^${lbl}@\(${lbl}-[0-9]*\)\$/\1/p" | sort -r | head -n 1)"
+		[ -z "$cv_snap" ] || [ "$cv_snap" != "$cv_newest" ] || snap="$cv_snap"
+	fi
+	if [ -n "$snap" ]; then
+		verify_copy "$d" "$lbl" "${GUID}" "$snap" check "$cv_facts"
+	else
+		snap="$(common_base_snapshot "$lbl")"
+		if [ -z "$snap" ]; then
+			export_clone "$lbl"
+			die "${lbl} on ${d} and ${POOL} share no complete snapshot, so the clone cannot be compared with its source; 'opn-zclone run-clone ${d}' refreshes it"
+		fi
+		verify_copy "$d" "$lbl" "${GUID}" "$snap" check
+	fi
+	step "done"
+	msg ""
+	msg "${VF_REPORT}"
+	msg ""
+	if is_opnsense; then
+		msg "    DISCONNECT ${d} NOW. A clone drive left attached is imported over the running system at the next boot."
+	else
+		msg "    DISCONNECT ${d} NOW."
+	fi
+	[ "${VERIFY_OK}" -eq 1 ] || die "${lbl} on ${d} is not the same as ${POOL}@${snap} (see the report above)"
 }
 
 # Install the boot guard. The hook text is embedded here so the script is
@@ -2517,6 +3112,7 @@ cmd_restore() {
 		set -- $(disk_geometry "$d")
 		mkdir -p "${STATE_DIR}"
 		printf '%s|%s|%s|%s|%s|%s\n' "$lbl" "$uuid" "$guid" "$(disk_ident "$d")" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${REGISTRY}"
+		rm -f "${STATE_DIR}/facts-${lbl}"
 		{
 			printf 'label=%s\n' "$lbl"
 			printf 'device=%s\n' "$d"
@@ -3169,6 +3765,7 @@ case "$cmd" in
 	run-clone|run)    cmd_run "$@" ;;
 	unregister-clone) cmd_unregister "$@" ;;
 	make-primary)     cmd_primary "$@" ;;
+	verify-clone)     cmd_verify "$@" ;;
 	cleanup-clone)    cmd_cleanup; STEP="done" ;;
 	create-bundle)    cmd_bundle "$@" ;;
 	list-bundles)     cmd_bundles "$@"; STEP="done" ;;

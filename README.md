@@ -4,11 +4,14 @@ Bootable copies of a running OPNsense firewall, on another drive or as files.
 
 `opn-zclone` is a single shell script. It uses ZFS snapshots and `zfs send` to copy the system you are running onto a USB stick, an SSD in an enclosure, or any other drive that is big enough. If the internal drive dies, you boot from the copy. It can also save the system as a "bundle", a folder of files on an ordinary drive, and turn that back into a bootable drive later.
 
+If you know Carbon Copy Cloner on the Mac, this is the same idea for OPNsense, in a terminal.
+
 > **This tool erases drives.** Every command that does so shows you the drive first and asks you to type a confirmation. Read what it shows. You use it at your own risk, and you should have a separate backup of your OPNsense configuration.
 
 ## What it does
 
 - Makes a bootable clone of the running system on a larger or smaller drive, and refreshes it later by sending only what changed
+- Checks each copy against the system it was made from, read back from the drive, and shows the result in a short report
 - Turns a clone back into a permanent internal drive with the standard OPNsense names
 - Saves the system as a bundle, with optional encryption, and restores a bundle to a new bootable drive
 - Keeps a set number of bundles, and can run unattended from the OPNsense cron page
@@ -122,13 +125,53 @@ Unplug the drive when it tells you to.
 
 If the clone and the system no longer have a snapshot in common, for example on a drive made by `restore-bundle`, the clone cannot be refreshed. `run-clone` then says so and offers to rebuild it from scratch. The drive is not bootable until that has finished.
 
+### The check after each copy
+
+Every `register-clone`, `run-clone` and `make-primary` ends with a check of the copy. The clone is first read back from the drive in full (`zpool scrub`), then compared with the snapshot that was sent, not with the running system, which has already moved on. The result fits in a few lines:
+
+```
+               SOURCE                         CLONE
+               zroot, 16 Dec 00:44            zclone-backup on da0
+  Datasets     14                      ====   14
+  Files        90,579 (1.9 GiB)        ====   90,579 (1.9 GiB)
+  Version      OPNsense 26.7           ====   OPNsense 26.7
+  Settings     config.xml 29f1e050     ====   config.xml 29f1e050
+  EFI boot     958e3805, BIOS e3af     ====   958e3805, BIOS e3af
+  Starts from  ROOT/default            ====   ROOT/default
+  Uses         its own EFI and swap    ====   its own EFI and swap
+
+  MATCH  7 of 7 the same. Whole clone read back from the drive, 0 errors.
+```
+
+| Row | What is compared |
+|---|---|
+| Datasets | Every dataset, with the ID of its snapshot, its mountpoint and canmount |
+| Files | Name, type, permissions, owner, size and modification time of every file of the system's root, less the few files the clone must have of its own (`/etc/fstab`, `zpool.cache`, a rewritten `loader.conf`) |
+| Version | The OPNsense and FreeBSD versions |
+| Settings | A checksum of `/conf/config.xml` |
+| EFI boot | A checksum of the EFI partition as read from each drive, and of the legacy boot code where there is some |
+| Starts from | The boot environment each one starts from |
+| Uses | Each one's `/etc/fstab` names the EFI and swap partitions of its own drive, and the clone's loader does not name the source's pool |
+
+A row that differs shows a red `=/=` instead of the green `====`, and the last line says `DIFFERENT`, names the rows and says not to rely on the clone; up to five files that differ are listed below it. A read or checksum error found while reading the clone back makes it fail too. The command then ends with exit status 1.
+
+The report says the copy is the same as the source in the ways that matter. Only starting from it proves that your firmware boots it, so try that once (below).
+
+To check a clone drive later without changing anything on it:
+
+```
+opn-zclone verify-clone
+```
+
+It compares the clone with the firewall as it was when the clone's last copy was checked, so boot environments deleted or activated since, or boot files updated since, do not make it differ. It reads the clone's snapshots back from the drive. A clone that has been started since its copy will differ in Files, because the running system writes to its own files, and can differ in EFI boot, because its EFI partition is marked as in use.
+
 **When the internal drive has failed:** plug in the clone and choose it in the firmware's boot menu. The firewall runs from it as it was at the last refresh. To move to a new internal drive, install the drive, boot from the clone, and run:
 
 ```
 opn-zclone make-primary
 ```
 
-That copies the running clone to the new drive under the standard names. Shut down, unplug the clone, and start from the new drive.
+That copies the running clone to the new drive under the standard names and checks the copy. Shut down, unplug the clone, and start from the new drive. If the check does not pass, keep running from the clone.
 
 Booting from a clone has been tried on a real firewall and in a virtual machine, and it came up normally. `make-primary` has been tried in the virtual machine. Try booting from your clone once before you need it, because firmware differs.
 
