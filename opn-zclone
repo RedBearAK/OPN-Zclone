@@ -24,6 +24,18 @@
 # Version: the VERSION line below (date-based, patch number resets to 0 each day)
 #
 # --- changelog ---
+#   20261216.0  cleanup after a stop always runs to its end, and waits up
+#               to 15 s for a snapshot, pool or store still in use;
+#               checksums are made from the bytes on their way to the
+#               store; restore-bundle ends with the same check as rescue;
+#               snapshots left by a create-bundle or create-primary that
+#               did not end are listed by status and removed by the next
+#               run; refresh-clone offers a rebuild when the clone's own
+#               snapshot is gone; create-clone, create-store and
+#               restore-bundle ask for the drive's name when it holds a
+#               system or a pool; stricter checks of labels, keep counts,
+#               the store's path and extra arguments; the guard's new file
+#               is no longer written inside rc.syshook.d/early.
 #   20261215.7  new command names: create-clone, refresh-clone,
 #               forget-clone, create-primary, create-store and
 #               restore-bundle --primary (the old names still work).
@@ -178,7 +190,7 @@ STD_PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin"
 PATH="${STD_PATH}${PATH:+:${PATH}}"
 export PATH
 
-VERSION="20261215.7"
+VERSION="20261216.0"
 
 # Constants. Nothing here identifies the source; that is discovered at
 # run time by detect_source below.
