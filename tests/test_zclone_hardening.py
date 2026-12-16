@@ -294,6 +294,41 @@ class BundleOwner(StoreCase):
         self.assertNotIn("fw-20260601T000000Z", os.listdir(self.bundles))
 
 
+class ExtraArguments(ZcloneCase):
+    """Every command refuses arguments beyond those its Usage line names, the same way, before anything runs."""
+
+    TAKES = {  # command: the most arguments it takes, as written in a valid call
+        "create-clone": ["zclone-A", "da4"], "refresh-clone": ["da4"], "verify-clone": ["da4"],
+        "forget-clone": ["--clear", "zclone-A"], "create-primary": ["da4"], "cleanup-clone": [],
+        "create-bundle": ["/mnt/x", "--keep", "3", "--recipient", "age1key5", "--group", "office"],
+        "list-bundles": ["/mnt/x"], "prune-bundles": ["/mnt/x", "2"], "set-keep": ["4", "/mnt/x"],
+        "restore-bundle": ["/mnt/x", "da4", "--identity", "/root/key.txt", "--primary"],
+        "rescue": ["/mnt/x", "da4", "--identity", "/tmp/k"], "create-store": ["da7"], "mount-store": [],
+        "umount-store": [], "store-status": [], "list-drives": [], "wipe-drive": ["da9"], "clear-drive": ["da2"],
+        "status": [], "install": [], "update": ["/tmp/opn-zclone"], "install-guard": [], "remove-guard": [],
+        "version": [], "changelog": [], "action-text": [],
+        # old names count as the new ones
+        "unmount-store": [], "run-clone": ["da4"],
+    }
+
+    def test_one_argument_too_many_is_refused_by_every_command(self):
+        extras = ("extra", "da12", "zclone-Q")
+        for number, (command, args) in enumerate(sorted(self.TAKES.items())):
+            extra = extras[number % len(extras)]
+            done = self.run_zclone(command, *(args + [extra]))
+            self.assertEqual(done.returncode, 64, command + ": " + done.stdout + done.stderr)
+            self.assertIn("ERROR: too many arguments for 'opn-zclone ", done.stderr, command)
+            self.assertEqual(done.stdout, "", command)
+            self.assertFalse(os.path.exists(os.path.join(self.fx, "gpart.log")), command)
+
+    def test_the_values_of_options_are_not_counted(self):
+        done = self.run_zclone("create-bundle", os.path.join(self.tmp, "nowhere"), "--keep", "2", "--group", "office")
+        self.assertNotIn("too many arguments", done.stderr)
+        self.assertIn("no such directory", done.stderr)
+        done = self.run_zclone("prune-bundles", os.path.join(self.tmp, "nowhere"), "2")
+        self.assertNotIn("too many arguments", done.stderr)
+
+
 def subprocess_label(case, label):
     done = subprocess.run(["dash", "-c", '. "$1"; valid_label "$2" && echo yes || echo no', "harness", case.library,
                            label], capture_output=True, text=True, env=case.env(), timeout=60)

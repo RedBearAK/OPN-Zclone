@@ -5370,6 +5370,9 @@ fi
 CMD_GIVEN="$1"
 CMD="$(new_name "$1")"; shift
 case "$CMD" in
+	version|--version|-V|changelog|action-text) [ $# -eq 0 ] || usage "too many arguments" ;;
+esac
+case "$CMD" in
 	version|--version|-V) msg "opn-zclone ${VERSION}"; STEP="done"; exit 0 ;;
 	changelog) cmd_changelog; STEP="done"; exit 0 ;;
 	action-text) action_text; STEP="done"; exit 0 ;;
@@ -5388,6 +5391,24 @@ mn_known="$(help_entry "$CMD" | grep -o -- '--[a-z][a-z-]*' | sort -u)"
 for a; do
 	case "$a" in -*) printf '%s\n' ${mn_known} | grep -qxF -- "$a" || usage "unknown option '$a'" "$a" ;; esac
 done
+# How many arguments a command takes besides its options and the values
+# of the options that take one (as its help's Usage line says); more are
+# refused here, the same way for every command, before anything runs.
+case "$CMD" in
+	create-clone|prune-bundles|set-keep|restore-bundle|rescue) mn_max=2 ;;
+	refresh-clone|verify-clone|forget-clone|create-primary|create-bundle|list-bundles|create-store|wipe-drive|clear-drive|update) mn_max=1 ;;
+	*) mn_max=0 ;;
+esac
+mn_count=0; mn_value=0
+for a; do
+	if [ "$mn_value" -eq 1 ]; then mn_value=0; continue; fi
+	case "$a" in
+		--keep|--recipient|--group|--identity) mn_value=1 ;;
+		-*) ;;
+		*) mn_count=$((mn_count + 1)) ;;
+	esac
+done
+[ "$mn_count" -le "$mn_max" ] || usage "too many arguments"
 need_root
 need_tools "$CMD" "${1:-}"
 case "$CMD" in install|update|install-guard|remove-guard|list-bundles|prune-bundles|set-keep|rescue|wipe-drive|clear-drive) ;; *) detect_source ;; esac
