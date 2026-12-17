@@ -196,7 +196,7 @@ Without it, OPNsense finds the clone's pool when it starts and can mount the clo
 opn-zclone status
 ```
 
-There is a second risk that the guard can't remove: the firmware may choose to start from the clone instead of the internal drive. So unplug clones when the run is done. If it has already happened, see [I've been running from my clone by accident](#ive-been-running-from-my-clone-by-accident-what-now).
+There is a second risk that the guard can't remove: the firmware may choose to start from the clone instead of the internal drive. So unplug clones when the run is done. If you want to leave one attached anyway, some drives are a better choice than others: [Drives for a clone that stays attached](README.md#drives-for-a-clone-that-stays-attached). If it has already happened, see [I've been running from my clone by accident](#ive-been-running-from-my-clone-by-accident-what-now).
 
 ### The drive was unplugged, or the power failed, in the middle of a run. What now?
 
