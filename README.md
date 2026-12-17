@@ -353,6 +353,18 @@ python3 -m unittest discover -s tests
 
 The script was called `zclone` before it was published, and the things it creates still are: drive labels start with `zclone-`, bundles are in `zclone-bundles`, and its records are in `/var/db/zclone`. It has no connection with other projects called zclone.
 
+## Sponsor / Donate
+
+A tool like this takes a lot of time to get right: it runs as root, it erases drives, and a copy that only looks good is worse than none. If OPN-Zclone saved your firewall, or just lets you sleep better, and you would like me to keep maintaining and improving it, you can throw some money at me on one of these platforms:
+
+<a href="https://www.buymeacoffee.com/RedBearAK"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=RedBearAK&button_colour=865e3c&font_colour=ffffff&font_family=Bree&outline_colour=ffffff&coffee_colour=FFDD00" /></a>
+
+https://buymeacoffee.com/RedBearAK
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/G2G34VVZW)
+
+https://ko-fi.com/RedBearAK
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
