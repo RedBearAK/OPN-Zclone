@@ -357,7 +357,7 @@ The script was called `zclone` before it was published, and the things it create
 
 A tool like this takes a lot of time to get right: it runs as root, it erases drives, and a copy that only looks good is worse than none. If OPN-Zclone saved your firewall, or just lets you sleep better, and you would like me to keep maintaining and improving it, you can throw some money at me on one of these platforms:
 
-<a href="https://www.buymeacoffee.com/RedBearAK"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=RedBearAK&button_colour=865e3c&font_colour=ffffff&font_family=Bree&outline_colour=ffffff&coffee_colour=FFDD00" /></a>
+<a href="https://www.buymeacoffee.com/RedBearAK"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=&slug=RedBearAK&button_colour=865e3c&font_colour=ffffff&font_family=Bree&outline_colour=ffffff&coffee_colour=FFDD00" /></a>
 
 https://buymeacoffee.com/RedBearAK
 
