@@ -210,6 +210,23 @@ That copies the running clone to the new drive under the standard names and chec
 
 Booting from a clone has been tried on a real firewall and in a virtual machine, and it came up normally. `create-primary` has been tried in the virtual machine. Try booting from your clone once before you need it, because firmware differs.
 
+### Drives for a clone that stays attached
+
+The safe habit is to unplug a clone when the run is done. If you want to leave one attached anyway, install the boot guard, and choose a drive that your firmware won't start from on its own.
+
+A USB drive tells the system that it is either "removable" or "fixed". Most ordinary sticks say removable. SSDs in enclosures say fixed, and so do some fast sticks. On the one firewall where this was tried, the firmware started from a fixed clone ahead of the internal drive, and left a removable one alone. Other firmware can behave differently. `opn-zclone list-drives` shows the word for each attached drive.
+
+| Drive | Says it is | Restart with the clone attached | First full copy |
+|---|---|---|---|
+| Samsung BAR Plus, 128 GB | removable | not tried yet | about 2 minutes |
+| Kingston DataTraveler 2.0, 16 GB | removable | started from the internal drive | about 27 minutes |
+| Lexar JumpDrive D50E, 128 GB | **fixed** | not tried | under a minute |
+| NVMe SSD in a USB enclosure (Realtek RTL9210) | **fixed** | **started from the clone** | not recorded |
+
+The copies were 4 to 6 GiB, made with different versions of the script, so take the times as a rough guide. The same model can change inside from one size or batch to the next: check yours with `list-drives`, then restart once while you are there to watch.
+
+If you have tried another drive, please [open an issue](https://github.com/RedBearAK/OPN-Zclone/issues) with its model and size, the word `list-drives` shows, and which drive the firewall started from.
+
 ## Bundles
 
 A bundle holds the whole system as files. There is no ZFS pool on the drive, so it can stay plugged in.
